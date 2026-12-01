@@ -18,7 +18,7 @@ use crate::store::{normalize_device_id, AuthStore, DeviceStore};
 use super::codec_udp::update_smoothed_rtt_ms;
 use super::state::{
     apply_peer_nat_update, device_lock_index, ActivePeer, DeviceStatusBroadcast, PeerCancel,
-    PeerNatUpdate, SignalShutdown, DEVICE_LOCK_STRIPES,
+    PeerNatUpdate, PendingTcpPunchStore, SignalShutdown, DEVICE_LOCK_STRIPES,
 };
 use super::types::{ActiveControllerSummary, SignalConfig, SignalMsg};
 
@@ -31,9 +31,11 @@ pub struct SignalHub {
     device_locks: [Mutex<()>; DEVICE_LOCK_STRIPES],
     pub(super) connect_rate_limits: DashMap<String, VecDeque<Instant>>,
     pub(super) udp_rate_limits: DashMap<IpAddr, VecDeque<Instant>>,
+    pub(super) tcp_probe_rate_limits: DashMap<IpAddr, VecDeque<Instant>>,
     pub(super) wol_rate_limits: DashMap<String, VecDeque<Instant>>,
     pub(super) wol_caller_rate_limits: DashMap<String, VecDeque<Instant>>,
     pub(super) issued_relay_tokens: DashMap<String, Instant>,
+    pub(super) pending_tcp_punches: std::sync::Mutex<PendingTcpPunchStore>,
     pub(super) conn_semaphore: Arc<Semaphore>,
     pub(super) shutdown: SignalShutdown,
     pub(super) in_flight_tasks: AtomicUsize,
@@ -61,9 +63,11 @@ impl SignalHub {
             device_locks: std::array::from_fn(|_| Mutex::new(())),
             connect_rate_limits: DashMap::new(),
             udp_rate_limits: DashMap::new(),
+            tcp_probe_rate_limits: DashMap::new(),
             wol_rate_limits: DashMap::new(),
             wol_caller_rate_limits: DashMap::new(),
             issued_relay_tokens: DashMap::new(),
+            pending_tcp_punches: std::sync::Mutex::new(PendingTcpPunchStore::new()),
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
             shutdown: SignalShutdown::new(),
             in_flight_tasks: AtomicUsize::new(0),
@@ -92,9 +96,11 @@ impl SignalHub {
             device_locks: std::array::from_fn(|_| Mutex::new(())),
             connect_rate_limits: DashMap::new(),
             udp_rate_limits: DashMap::new(),
+            tcp_probe_rate_limits: DashMap::new(),
             wol_rate_limits: DashMap::new(),
             wol_caller_rate_limits: DashMap::new(),
             issued_relay_tokens: DashMap::new(),
+            pending_tcp_punches: std::sync::Mutex::new(PendingTcpPunchStore::new()),
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
             shutdown: SignalShutdown::new(),
             in_flight_tasks: AtomicUsize::new(0),
@@ -119,6 +125,21 @@ impl SignalHub {
 
     pub fn punch_coord_count(&self) -> u64 {
         self.punch_coord_count.load(Ordering::Relaxed)
+    }
+
+    pub fn pending_tcp_punch_count(&self) -> usize {
+        self.pending_tcp_punches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub(super) fn purge_pending_tcp_punches_for_peer(&self, device_id: &str) {
+        let mut pending = self
+            .pending_tcp_punches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.purge_for_peer(device_id);
     }
 
     pub fn is_peer_connected(&self, device_id: &str) -> bool {
@@ -349,6 +370,7 @@ impl SignalHub {
             let removed = self.peers.remove(&norm);
             if let Some((_, ref peer)) = removed {
                 peer.cancel.kick(reason);
+                self.purge_pending_tcp_punches_for_peer(&norm);
             }
             if let Err(err) = self.ephemeral.remove_online(&norm).await {
                 warn!(device_id = %norm, error = %err, "failed to remove kicked device from ephemeral store");

@@ -60,6 +60,7 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -143,6 +144,7 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
             nat_port_range: None,
             smoothed_rtt_ms: None,
             rcp2_v2: false,
+            tcp_punch: false,
             active_controllers: Vec::new(),
         },
     );
@@ -294,6 +296,7 @@ async fn punch_coord_delivers_alt_ip_secret_rtt_sync_and_nat_port_ranges() {
             nat_port_delta: Some(2),
             nat_port_range: Some([30_000, 31_000]),
             rcp2_v2: true,
+            tcp_punch: false,
         },
     )
     .await
@@ -338,6 +341,7 @@ async fn punch_coord_delivers_alt_ip_secret_rtt_sync_and_nat_port_ranges() {
             nat_port_delta: None,
             nat_port_range: Some([0, 1000]),
             rcp2_v2: true,
+            tcp_punch: false,
         },
     )
     .await
@@ -607,6 +611,7 @@ async fn punch_secret_requires_both_peers_rcp2_v2() {
                 nat_port_delta: None,
                 nat_port_range: None,
                 rcp2_v2: host_v2,
+                tcp_punch: false,
             },
         )
         .await
@@ -643,6 +648,7 @@ async fn punch_secret_requires_both_peers_rcp2_v2() {
                 nat_port_delta: None,
                 nat_port_range: None,
                 rcp2_v2: client_v2,
+                tcp_punch: false,
             },
         )
         .await
@@ -810,6 +816,7 @@ async fn hardware_metadata_register_update_assist_and_status_broadcast() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -847,6 +854,7 @@ async fn hardware_metadata_register_update_assist_and_status_broadcast() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await

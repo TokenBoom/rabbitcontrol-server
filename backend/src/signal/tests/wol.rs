@@ -164,6 +164,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -237,6 +238,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -273,6 +275,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -318,6 +321,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -584,6 +588,7 @@ async fn wol_signaling_lan_peer_relay_and_no_relay_peer() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -621,6 +626,7 @@ async fn wol_signaling_lan_peer_relay_and_no_relay_peer() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -658,6 +664,7 @@ async fn wol_signaling_lan_peer_relay_and_no_relay_peer() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -875,6 +882,7 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -963,6 +971,7 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -1069,6 +1078,7 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
             nat_port_range: None,
             smoothed_rtt_ms: None,
             rcp2_v2: false,
+            tcp_punch: false,
             active_controllers: Vec::new(),
         },
     );

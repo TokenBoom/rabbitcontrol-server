@@ -8,7 +8,7 @@ use crate::store::{
 };
 
 use super::codec_udp::{canonical_ip, update_smoothed_rtt_ms};
-use super::connect::{ConnectRequestParams, RelayAllocParams};
+use super::connect::{ConnectRequestParams, RelayAllocParams, TcpPunchOfferParams};
 use super::hub::SignalHub;
 use super::state::{apply_peer_nat_update, PeerCancel};
 use super::types::SignalMsg;
@@ -247,6 +247,29 @@ impl SignalHub {
                         target_id,
                         session_id,
                         takeover,
+                    },
+                )
+                .await;
+            }
+
+            SignalMsg::TcpPunchOffer {
+                target_id,
+                session_id,
+                nonce,
+                public_tcp_addrs,
+                lan_tcp_addrs,
+            } => {
+                self.handle_tcp_punch_offer(
+                    device_id,
+                    conn_id,
+                    cancel,
+                    self_tx,
+                    TcpPunchOfferParams {
+                        target_id,
+                        session_id,
+                        nonce,
+                        public_tcp_addrs,
+                        lan_tcp_addrs,
                     },
                 )
                 .await;

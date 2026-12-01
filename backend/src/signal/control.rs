@@ -264,12 +264,23 @@ impl SignalHub {
         code: &'static str,
         message: impl Into<String>,
     ) {
+        Self::send_session_error(tx, target_id, code, message, None);
+    }
+
+    pub(super) fn send_session_error(
+        tx: &mpsc::Sender<SignalMsg>,
+        target_id: &str,
+        code: &'static str,
+        message: impl Into<String>,
+        session_id: Option<String>,
+    ) {
         Self::send_nonblocking(
             tx,
             target_id,
             SignalMsg::Error {
                 code: code.into(),
                 message: message.into(),
+                session_id,
             },
         );
     }

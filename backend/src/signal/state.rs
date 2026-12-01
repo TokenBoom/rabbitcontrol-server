@@ -1,6 +1,8 @@
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, watch};
@@ -240,7 +242,281 @@ pub(super) struct ActivePeer {
     pub(super) nat_port_range: Option<[u16; 2]>,
     pub(super) smoothed_rtt_ms: Option<u32>,
     pub(super) rcp2_v2: bool,
+    pub(super) tcp_punch: bool,
     pub(super) active_controllers: Vec<ActiveControllerSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct PendingTcpPunchKey {
+    pub(super) session_id: String,
+    pub(super) nonce: String,
+    pub(super) peer_lo: String,
+    pub(super) peer_hi: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingTcpPunch {
+    pub(super) seq: u64,
+    pub(super) initiator_id: String,
+    pub(super) initiator_conn_id: u64,
+    pub(super) initiator_public_tcp_addrs: Vec<String>,
+    pub(super) initiator_lan_tcp_addrs: Vec<String>,
+    pub(super) expires_at: Instant,
+}
+
+pub(super) struct PendingTcpPunchInsert {
+    pub(super) key: PendingTcpPunchKey,
+    pub(super) initiator_id: String,
+    pub(super) initiator_conn_id: u64,
+    pub(super) public_tcp_addrs: Vec<String>,
+    pub(super) lan_tcp_addrs: Vec<String>,
+    pub(super) expires_at: Instant,
+}
+
+pub(super) fn canonical_tcp_punch_key(
+    session_id: &str,
+    nonce: Option<&str>,
+    a: &str,
+    b: &str,
+) -> PendingTcpPunchKey {
+    let (peer_lo, peer_hi) = if a <= b {
+        (a.to_string(), b.to_string())
+    } else {
+        (b.to_string(), a.to_string())
+    };
+    PendingTcpPunchKey {
+        session_id: session_id.to_string(),
+        nonce: nonce.unwrap_or_default().to_string(),
+        peer_lo,
+        peer_hi,
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PendingTcpPunchStore {
+    entries: HashMap<PendingTcpPunchKey, PendingTcpPunch>,
+    by_peer: HashMap<String, Vec<PendingTcpPunchKey>>,
+    fifo: VecDeque<(u64, PendingTcpPunchKey)>,
+    next_seq: u64,
+}
+
+impl Default for PendingTcpPunchStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PendingTcpPunchStore {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            by_peer: HashMap::new(),
+            fifo: VecDeque::new(),
+            next_seq: 1,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        seq
+    }
+
+    fn unindex_peer(&mut self, peer_id: &str, key: &PendingTcpPunchKey) {
+        let remove_bucket = if let Some(keys) = self.by_peer.get_mut(peer_id) {
+            if let Some(pos) = keys.iter().position(|k| k == key) {
+                keys.swap_remove(pos);
+            }
+            keys.is_empty()
+        } else {
+            false
+        };
+        if remove_bucket {
+            self.by_peer.remove(peer_id);
+        }
+    }
+
+    fn remove_inner(&mut self, key: &PendingTcpPunchKey) -> Option<PendingTcpPunch> {
+        let removed = self.entries.remove(key)?;
+        self.unindex_peer(&key.peer_lo, key);
+        if key.peer_hi != key.peer_lo {
+            self.unindex_peer(&key.peer_hi, key);
+        }
+        Some(removed)
+    }
+
+    fn maybe_compact_fifo(&mut self) {
+        while let Some((seq, key)) = self.fifo.front() {
+            if self.entries.get(key).is_some_and(|e| e.seq == *seq) {
+                break;
+            }
+            self.fifo.pop_front();
+        }
+        let threshold = self.entries.len().saturating_mul(2).max(256);
+        if self.fifo.len() > threshold {
+            self.fifo
+                .retain(|(seq, key)| self.entries.get(key).is_some_and(|e| e.seq == *seq));
+        }
+    }
+
+    fn sweep_expired_and_evict_to_capacity(&mut self, max_entries: usize, now: Instant) {
+        while let Some((seq, key)) = self.fifo.front() {
+            match self.entries.get(key) {
+                None => {
+                    self.fifo.pop_front();
+                }
+                Some(entry) if entry.seq != *seq => {
+                    self.fifo.pop_front();
+                }
+                Some(entry) if entry.expires_at <= now => {
+                    let (_, expired_key) = self.fifo.pop_front().expect("front checked");
+                    self.remove_inner(&expired_key);
+                }
+                Some(_) => break,
+            }
+        }
+        while self.entries.len() >= max_entries {
+            let Some((seq, key)) = self.fifo.pop_front() else {
+                let Some(fallback_key) = self.entries.keys().next().cloned() else {
+                    break;
+                };
+                self.remove_inner(&fallback_key);
+                continue;
+            };
+            if self.entries.get(&key).is_some_and(|e| e.seq == seq) {
+                self.remove_inner(&key);
+            }
+        }
+    }
+
+    pub(super) fn get_live(
+        &mut self,
+        key: &PendingTcpPunchKey,
+        now: Instant,
+    ) -> Option<&PendingTcpPunch> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.expires_at <= now);
+        if expired {
+            self.remove(key);
+            return None;
+        }
+        self.entries.get(key)
+    }
+
+    pub(super) fn remove(&mut self, key: &PendingTcpPunchKey) -> Option<PendingTcpPunch> {
+        let removed = self.remove_inner(key)?;
+        self.maybe_compact_fifo();
+        Some(removed)
+    }
+
+    pub(super) fn refresh_in_place(
+        &mut self,
+        key: &PendingTcpPunchKey,
+        public_tcp_addrs: Vec<String>,
+        lan_tcp_addrs: Vec<String>,
+        expires_at: Instant,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        entry.seq = seq;
+        entry.initiator_public_tcp_addrs = public_tcp_addrs;
+        entry.initiator_lan_tcp_addrs = lan_tcp_addrs;
+        entry.expires_at = expires_at;
+        self.fifo.push_back((seq, key.clone()));
+        self.maybe_compact_fifo();
+        true
+    }
+
+    pub(super) fn insert_with_capacity(
+        &mut self,
+        item: PendingTcpPunchInsert,
+        max_entries: usize,
+        now: Instant,
+    ) -> Result<u64, ()> {
+        if max_entries == 0 {
+            return Err(());
+        }
+        if self.entries.contains_key(&item.key) {
+            self.remove_inner(&item.key);
+        }
+        if self.entries.len() >= max_entries {
+            self.sweep_expired_and_evict_to_capacity(max_entries, now);
+        }
+        let seq = self.alloc_seq();
+        let key = item.key;
+        self.entries.insert(
+            key.clone(),
+            PendingTcpPunch {
+                seq,
+                initiator_id: item.initiator_id,
+                initiator_conn_id: item.initiator_conn_id,
+                initiator_public_tcp_addrs: item.public_tcp_addrs,
+                initiator_lan_tcp_addrs: item.lan_tcp_addrs,
+                expires_at: item.expires_at,
+            },
+        );
+        self.by_peer
+            .entry(key.peer_lo.clone())
+            .or_default()
+            .push(key.clone());
+        if key.peer_hi != key.peer_lo {
+            self.by_peer
+                .entry(key.peer_hi.clone())
+                .or_default()
+                .push(key.clone());
+        }
+        self.fifo.push_back((seq, key));
+        self.maybe_compact_fifo();
+        Ok(seq)
+    }
+
+    pub(super) fn rollback_initiator(
+        &mut self,
+        key: &PendingTcpPunchKey,
+        initiator_id: &str,
+        initiator_conn_id: u64,
+    ) -> bool {
+        if self.entries.get(key).is_some_and(|e| {
+            e.initiator_id == initiator_id && e.initiator_conn_id == initiator_conn_id
+        }) {
+            self.remove(key).is_some()
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn purge_for_peer(&mut self, peer_id: &str) -> usize {
+        let Some(keys) = self.by_peer.remove(peer_id) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for key in keys {
+            if self.entries.remove(&key).is_some() {
+                removed += 1;
+                let other = if key.peer_lo == peer_id {
+                    &key.peer_hi
+                } else {
+                    &key.peer_lo
+                };
+                if other != peer_id {
+                    self.unindex_peer(other, &key);
+                }
+            }
+        }
+        if removed > 0 {
+            self.maybe_compact_fifo();
+        }
+        removed
+    }
 }
 
 impl ActivePeer {

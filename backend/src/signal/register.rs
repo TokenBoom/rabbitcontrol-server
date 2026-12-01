@@ -42,6 +42,7 @@ pub(super) struct ParsedRegister {
     pub(super) nat_port_delta_opt: Option<i16>,
     pub(super) nat_port_range_opt: Option<[u16; 2]>,
     pub(super) rcp2_v2: bool,
+    pub(super) tcp_punch: bool,
 }
 
 pub(super) struct ActivationInput {
@@ -60,6 +61,7 @@ pub(super) struct ActivationInput {
     pub(super) nat_port_delta_opt: Option<i16>,
     pub(super) nat_port_range_opt: Option<[u16; 2]>,
     pub(super) rcp2_v2: bool,
+    pub(super) tcp_punch: bool,
 }
 
 impl SignalHub {
@@ -74,6 +76,7 @@ impl SignalHub {
             &SignalMsg::Error {
                 code: code.into(),
                 message: message.into(),
+                session_id: None,
             },
             self.config.write_timeout,
         )
@@ -165,28 +168,28 @@ impl SignalHub {
         Ok(Some(user.id))
     }
 
-    pub(super) async fn read_and_parse_register_frame<R, W>(
+    pub(super) async fn read_first_signal_frame<R, W>(
         &self,
         reader: &mut R,
         writer: &mut W,
-    ) -> Option<ParsedRegister>
+    ) -> Option<SignalMsg>
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        // Step 1: First frame MUST be `register` within handshake_timeout.
-        let first_frame = tokio::select! {
+        // Step 1: First frame MUST arrive within handshake_timeout.
+        tokio::select! {
             biased;
-            _ = self.shutdown.cancelled() => return None,
+            _ = self.shutdown.cancelled() => None,
             res = tokio::time::timeout(
                 self.config.handshake_timeout,
                 read_signal_frame(reader),
             ) => match res {
-                Ok(Ok(Some(msg))) => msg,
-                Ok(Ok(None)) => return None,
+                Ok(Ok(Some(msg))) => Some(msg),
+                Ok(Ok(None)) => None,
                 Ok(Err(err)) => {
                     self.send_error_frame(writer, err_code::INVALID_FRAME, err.to_string()).await;
-                    return None;
+                    None
                 }
                 Err(_) => {
                     self.send_error_frame(
@@ -195,11 +198,20 @@ impl SignalHub {
                         "register frame timed out",
                     )
                     .await;
-                    return None;
+                    None
                 }
             },
-        };
+        }
+    }
 
+    pub(super) async fn parse_register_frame<W>(
+        &self,
+        first_frame: SignalMsg,
+        writer: &mut W,
+    ) -> Option<ParsedRegister>
+    where
+        W: AsyncWrite + Unpin,
+    {
         let SignalMsg::Register {
             device_id,
             device_key,
@@ -224,6 +236,7 @@ impl SignalHub {
             nat_port_delta,
             nat_port_range,
             rcp2_v2,
+            tcp_punch,
         } = first_frame
         else {
             self.send_error_frame(
@@ -299,6 +312,7 @@ impl SignalHub {
             nat_port_delta_opt: normalize_nat_port_delta(nat_port_delta),
             nat_port_range_opt: normalize_nat_port_range(nat_port_range),
             rcp2_v2,
+            tcp_punch,
         })
     }
 
@@ -616,6 +630,7 @@ impl SignalHub {
                 nat_port_range: input.nat_port_range_opt,
                 smoothed_rtt_ms: None,
                 rcp2_v2: input.rcp2_v2,
+                tcp_punch: input.tcp_punch,
                 active_controllers: Vec::new(),
             },
         ) {
@@ -628,6 +643,8 @@ impl SignalHub {
         } else {
             None
         };
+        // Defense-in-depth: a newly activated connection must never inherit stale pending TCP punch entries.
+        self.purge_pending_tcp_punches_for_peer(&device_id);
 
         if let Err(err) = self
             .ephemeral

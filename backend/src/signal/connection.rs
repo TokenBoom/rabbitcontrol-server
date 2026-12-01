@@ -13,13 +13,17 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::generated::error_codes::wire as err_code;
+use crate::store::{is_valid_device_id, normalize_device_id};
 
 use super::codec_tcp::{encode_signal_frame, read_signal_frame, write_frame_with_timeout};
-use super::codec_udp::canonical_socket_addr;
+use super::codec_udp::{canonical_socket_addr, constant_time_eq_bytes};
 use super::hub::SignalHub;
 use super::register::ActivationInput;
 use super::state::{wait_external_shutdown, wait_kicked, ActivePeer, PeerCancel, SignalTaskGuard};
-use super::types::{SignalError, SignalMsg, ACCEPT_ERROR_BACKOFF};
+use super::types::{
+    SignalError, SignalMsg, ACCEPT_ERROR_BACKOFF, MAX_NONCE_LEN, UDP_PROBE_TOKEN_LEN,
+};
+use super::validation::{check_sliding_window_rate_limit, validate_ascii_token};
 
 const SIGNAL_TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -367,6 +371,7 @@ impl SignalHub {
                     let _ = ctx.tx.try_send(SignalMsg::Error {
                         code: err_code::INVALID_FRAME.into(),
                         message: err.to_string(),
+                        session_id: None,
                     });
                     break;
                 }
@@ -390,6 +395,7 @@ impl SignalHub {
             .remove_if(device_id, |_, peer| peer.conn_id == conn_id)
             .map(|(_, p)| p);
         if let Some(ref peer) = removed {
+            self.purge_pending_tcp_punches_for_peer(device_id);
             if !self.peers.contains_key(device_id) {
                 if let Err(err) = self.ephemeral.remove_online(device_id).await {
                     warn!(%device_id, error = %err, "failed to remove offline device from ephemeral store");
@@ -400,6 +406,104 @@ impl SignalHub {
             }
         }
         removed
+    }
+
+    async fn shutdown_writer<W: AsyncWrite + Unpin>(&self, writer: &mut W) {
+        let _ = tokio::time::timeout(self.config.write_timeout, writer.shutdown()).await;
+    }
+
+    async fn handle_tcp_probe<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut W,
+        remote_addr: SocketAddr,
+        device_id: String,
+        probe_token: String,
+        nonce: String,
+    ) {
+        let canonical_remote = canonical_socket_addr(remote_addr);
+
+        // Rate-limit BEFORE authentication using a dedicated bounded per-IP sliding window.
+        if !check_sliding_window_rate_limit(
+            &self.tcp_probe_rate_limits,
+            canonical_remote.ip(),
+            self.config.udp_rate_limit_max,
+            self.config.udp_rate_limit_window,
+        ) {
+            self.send_error_frame(
+                writer,
+                err_code::RATE_LIMITED,
+                "too many tcp_probe requests",
+            )
+            .await;
+            self.shutdown_writer(writer).await;
+            return;
+        }
+
+        let norm_device_id = normalize_device_id(&device_id);
+        if !is_valid_device_id(&norm_device_id) {
+            self.send_error_frame(
+                writer,
+                err_code::INVALID_PAYLOAD,
+                "device_id must be a valid 9-digit device ID",
+            )
+            .await;
+            self.shutdown_writer(writer).await;
+            return;
+        }
+
+        if nonce.is_empty() {
+            self.send_error_frame(writer, err_code::INVALID_PAYLOAD, "nonce must not be empty")
+                .await;
+            self.shutdown_writer(writer).await;
+            return;
+        }
+        if let Err(reason) = validate_ascii_token(&nonce, MAX_NONCE_LEN, "nonce") {
+            self.send_error_frame(writer, err_code::INVALID_PAYLOAD, reason)
+                .await;
+            self.shutdown_writer(writer).await;
+            return;
+        }
+
+        let mut token_bytes = [0u8; UDP_PROBE_TOKEN_LEN];
+        if probe_token.len() != UDP_PROBE_TOKEN_LEN * 2
+            || !probe_token.bytes().all(|b| b.is_ascii_hexdigit())
+            || hex::decode_to_slice(&probe_token, &mut token_bytes).is_err()
+        {
+            self.send_error_frame(
+                writer,
+                err_code::INVALID_PAYLOAD,
+                "probe_token must be 32 hex characters",
+            )
+            .await;
+            self.shutdown_writer(writer).await;
+            return;
+        }
+
+        let authorized = self.peers.get(&norm_device_id).is_some_and(|peer| {
+            peer.udp_probe_token
+                .is_some_and(|expected| constant_time_eq_bytes(&expected, &token_bytes))
+        });
+        if !authorized {
+            self.send_error_frame(
+                writer,
+                err_code::UNAUTHORIZED,
+                "unknown peer or invalid probe token",
+            )
+            .await;
+            self.shutdown_writer(writer).await;
+            return;
+        }
+
+        write_frame_with_timeout(
+            writer,
+            &SignalMsg::TcpProbeAck {
+                observed_tcp_addr: canonical_remote.to_string(),
+                nonce,
+            },
+            self.config.write_timeout,
+        )
+        .await;
+        self.shutdown_writer(writer).await;
     }
 
     async fn handle_stream_connection_inner<S>(
@@ -418,11 +522,40 @@ impl SignalHub {
 
         let (mut reader, mut writer) = tokio::io::split(stream);
 
-        let Some(parsed) = self
-            .read_and_parse_register_frame(&mut reader, &mut writer)
-            .await
-        else {
+        let Some(first_frame) = self.read_first_signal_frame(&mut reader, &mut writer).await else {
+            self.shutdown_writer(&mut writer).await;
             return;
+        };
+
+        let parsed = match first_frame {
+            SignalMsg::TcpProbe {
+                device_id,
+                probe_token,
+                nonce,
+            } => {
+                self.handle_tcp_probe(&mut writer, remote_addr, device_id, probe_token, nonce)
+                    .await;
+                return;
+            }
+            reg @ SignalMsg::Register { .. } => {
+                match self.parse_register_frame(reg, &mut writer).await {
+                    Some(parsed) => parsed,
+                    None => {
+                        self.shutdown_writer(&mut writer).await;
+                        return;
+                    }
+                }
+            }
+            _ => {
+                self.send_error_frame(
+                    &mut writer,
+                    err_code::EXPECTED_REGISTER,
+                    "first signaling frame must be register",
+                )
+                .await;
+                self.shutdown_writer(&mut writer).await;
+                return;
+            }
         };
 
         let authed_user_id = match self
@@ -432,6 +565,7 @@ impl SignalHub {
             Ok(uid) => uid,
             Err((code, message)) => {
                 self.send_error_frame(&mut writer, code, message).await;
+                self.shutdown_writer(&mut writer).await;
                 return;
             }
         };
@@ -446,6 +580,7 @@ impl SignalHub {
             )
             .await
         else {
+            self.shutdown_writer(&mut writer).await;
             return;
         };
 
@@ -469,6 +604,7 @@ impl SignalHub {
             nat_port_delta_opt: parsed.nat_port_delta_opt,
             nat_port_range_opt: parsed.nat_port_range_opt,
             rcp2_v2: parsed.rcp2_v2,
+            tcp_punch: parsed.tcp_punch,
         };
 
         let peer_status = match self

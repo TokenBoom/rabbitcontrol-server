@@ -70,6 +70,7 @@ async fn kick_during_inflight_register_and_heartbeat_clears_ephemeral_online() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -133,6 +134,7 @@ async fn kick_during_inflight_register_and_heartbeat_clears_ephemeral_online() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -226,6 +228,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
         SignalMsg::Register {
             device_id: None,
@@ -251,6 +254,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
         SignalMsg::Register {
             device_id: None,
@@ -276,6 +280,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     ] {
         let mut s = TcpStream::connect(tcp_addr).await.unwrap();
@@ -365,6 +370,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             .try_send(SignalMsg::Error {
                 code: "oversized_test".into(),
                 message: "Z".repeat(MAX_SIGNAL_FRAME_LEN + 1024),
+                session_id: None,
             })
             .unwrap();
     }
@@ -619,6 +625,7 @@ async fn h6_rate_limit_token_cap_and_failed_delivery_token_cleanup() {
                 nat_port_range: None,
                 smoothed_rtt_ms: None,
                 rcp2_v2: false,
+                tcp_punch: false,
                 active_controllers: Vec::new(),
             },
         );
@@ -755,6 +762,7 @@ async fn h7_max_connections_and_incremental_truncated_frame_read() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -842,6 +850,7 @@ async fn m4_concurrent_register_disable_and_kick_maintains_consistency() {
                     nat_port_delta: None,
                     nat_port_range: None,
                     rcp2_v2: false,
+                    tcp_punch: false,
                 },
             )
             .await;
@@ -907,6 +916,7 @@ async fn m4_concurrent_register_disable_and_kick_maintains_consistency() {
                     nat_port_delta: None,
                     nat_port_range: None,
                     rcp2_v2: false,
+                    tcp_punch: false,
                 },
             )
             .await;

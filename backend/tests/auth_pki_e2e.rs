@@ -499,6 +499,7 @@ async fn initial_admin_must_change_password_gate_and_settings_toggle() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -872,6 +873,7 @@ async fn signaling_owner_grant_assist_gate_and_mtls_relay_enforcement() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -909,6 +911,7 @@ async fn signaling_owner_grant_assist_gate_and_mtls_relay_enforcement() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -958,6 +961,7 @@ async fn signaling_owner_grant_assist_gate_and_mtls_relay_enforcement() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -1463,6 +1467,7 @@ async fn admin_disable_and_delete_user_kicks_signal_relay_and_protects_last_admi
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -2302,6 +2307,7 @@ async fn two_layer_remote_control_policy_gates_android_self_control_assist_and_r
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -2358,6 +2364,7 @@ async fn two_layer_remote_control_policy_gates_android_self_control_assist_and_r
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -2776,6 +2783,7 @@ async fn my_devices_orders_online_before_offline_even_when_offline_seen_later() 
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -2817,6 +2825,7 @@ async fn my_devices_orders_online_before_offline_even_when_offline_seen_later() 
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -2971,6 +2980,7 @@ async fn e2e_multi_controller_sync_force_disconnect_and_rest_device_views() {
                     nat_port_delta: None,
                     nat_port_range: None,
                     rcp2_v2: false,
+                    tcp_punch: false,
                 },
             )
             .await

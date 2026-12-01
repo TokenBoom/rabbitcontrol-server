@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -10,10 +11,12 @@ use crate::store::{
     validate_total_memory_mb, MAX_CPU_MODEL_LEN, MAX_GPU_MODEL_LEN, MAX_OS_VERSION_LEN,
 };
 
+use super::codec_udp::canonical_socket_addr;
 use super::types::{
     ActiveControllerSummary, MAX_ACTIVE_CONTROLLERS, MAX_APP_VERSION_LEN, MAX_ARCH_LEN,
     MAX_CONTROLLER_DEVICE_ID_LEN, MAX_CONTROLLER_MODE_LEN, MAX_DEVICE_GROUP_LEN, MAX_HOSTNAME_LEN,
-    MAX_LAN_ADDRS, MAX_LAN_ADDR_LEN, MAX_OS_LEN, MAX_SESSION_ID_LEN,
+    MAX_LAN_ADDRS, MAX_LAN_ADDR_LEN, MAX_NONCE_LEN, MAX_OS_LEN, MAX_PUBLIC_TCP_ADDRS,
+    MAX_PUBLIC_TCP_ADDR_LEN, MAX_SESSION_ID_LEN,
 };
 
 const MAX_RATE_LIMIT_TRACKED_KEYS: usize = 16_384;
@@ -73,6 +76,23 @@ pub(super) fn resolve_optional_ascii_token(
     }
 }
 
+pub(super) fn validate_optional_tcp_punch_nonce(
+    nonce: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = nonce else {
+        return Ok(None);
+    };
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err("nonce must not contain NUL or control characters".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("nonce must not be empty".into());
+    }
+    validate_ascii_token(trimmed, MAX_NONCE_LEN, "nonce")?;
+    Ok(Some(trimmed.to_string()))
+}
+
 pub(super) fn validate_lan_addrs(addrs: &[String]) -> Result<(), String> {
     if addrs.len() > MAX_LAN_ADDRS {
         return Err(format!(
@@ -93,6 +113,37 @@ pub(super) fn validate_lan_addrs(addrs: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(super) fn validate_public_tcp_addrs(addrs: &[String]) -> Result<Vec<String>, String> {
+    if addrs.len() > MAX_PUBLIC_TCP_ADDRS {
+        return Err(format!(
+            "public_tcp_addrs exceeds maximum of {MAX_PUBLIC_TCP_ADDRS} entries"
+        ));
+    }
+    let mut out = Vec::with_capacity(addrs.len());
+    for raw in addrs {
+        if raw.is_empty() || raw.len() > MAX_PUBLIC_TCP_ADDR_LEN {
+            return Err(format!(
+                "each public_tcp_addrs entry must be 1..={MAX_PUBLIC_TCP_ADDR_LEN} bytes"
+            ));
+        }
+        let parsed: SocketAddr = raw
+            .parse()
+            .map_err(|_| "each public_tcp_addrs entry must be a valid SocketAddr".to_string())?;
+        let canonical = canonical_socket_addr(parsed);
+        if canonical.port() == 0 {
+            return Err("public_tcp_addrs port must be non-zero".into());
+        }
+        if canonical.ip().is_unspecified() {
+            return Err("public_tcp_addrs IP must not be unspecified".into());
+        }
+        let formatted = canonical.to_string();
+        if !out.contains(&formatted) {
+            out.push(formatted);
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn validate_metadata_field(

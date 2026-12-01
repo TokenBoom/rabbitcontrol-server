@@ -185,6 +185,7 @@ fn all_signal_emitted_wire_codes_exist_in_spec() {
         (err_code::PEER_BUSY, "peer_busy"),
         (err_code::PEER_DISABLED, "peer_disabled"),
         (err_code::PEER_NOT_FOUND, "peer_not_found"),
+        (err_code::PEER_OFFLINE, "peer_offline"),
         (err_code::RATE_LIMITED, "rate_limited"),
         (err_code::REGISTER_FAILED, "register_failed"),
         (err_code::RELAY_CAPACITY_EXCEEDED, "relay_capacity_exceeded"),
@@ -230,11 +231,21 @@ fn all_signal_emitted_wire_codes_exist_in_spec() {
     let err_json = serde_json::to_value(SignalMsg::Error {
         code: err_code::REMOTE_CONTROL_DISABLED.into(),
         message: "对方未开启允许远程控制".into(),
+        session_id: None,
     })
     .unwrap();
     assert_eq!(err_json["type"], "error");
     assert_eq!(err_json["code"], "remote_control_disabled");
     assert_eq!(err_json["message"], "对方未开启允许远程控制");
+    assert!(err_json.get("session_id").is_none());
+
+    let scoped_err_json = serde_json::to_value(SignalMsg::Error {
+        code: err_code::PEER_OFFLINE.into(),
+        message: "target peer is offline".into(),
+        session_id: Some("sess-42".into()),
+    })
+    .unwrap();
+    assert_eq!(scoped_err_json["session_id"], "sess-42");
 
     let kicked_json = serde_json::to_value(SignalMsg::Kicked {
         reason: err_code::REPLACED_BY_NEW_CONNECTION.into(),

@@ -18,6 +18,7 @@ mod control_state;
 mod lifecycle;
 mod punch_sync_and_policy;
 mod takeover;
+mod tcp_punch;
 mod udp_and_punch;
 mod wol;
 
@@ -201,6 +202,7 @@ async fn register_peer_helper(
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -340,6 +342,7 @@ async fn register_authed_peer_helper(
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await

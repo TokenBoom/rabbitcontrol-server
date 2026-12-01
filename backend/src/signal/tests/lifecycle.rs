@@ -81,6 +81,7 @@ async fn native_tcp_signaling_full_flow_and_kick() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -117,6 +118,7 @@ async fn native_tcp_signaling_full_flow_and_kick() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -330,6 +332,7 @@ async fn native_tcp_signaling_full_flow_and_kick() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -383,6 +386,7 @@ async fn duplicate_reconnect_kicks_old_and_mismatch_rejected() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -425,6 +429,7 @@ async fn duplicate_reconnect_kicks_old_and_mismatch_rejected() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -462,6 +467,7 @@ async fn duplicate_reconnect_kicks_old_and_mismatch_rejected() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -532,6 +538,7 @@ async fn kick_and_replace_terminate_stalled_peer_and_protect_new_lan_addrs() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -574,6 +581,7 @@ async fn kick_and_replace_terminate_stalled_peer_and_protect_new_lan_addrs() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -650,6 +658,7 @@ async fn kick_and_replace_terminate_stalled_peer_and_protect_new_lan_addrs() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -690,6 +699,7 @@ async fn kick_and_replace_terminate_stalled_peer_and_protect_new_lan_addrs() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -778,6 +788,7 @@ async fn idle_timeout_exits_promptly_when_writer_is_stalled() {
             nat_port_delta: None,
             nat_port_range: None,
             rcp2_v2: false,
+            tcp_punch: false,
         },
     )
     .await
@@ -869,6 +880,7 @@ async fn claimed_device_id_mismatch_does_not_insert_or_mutate_store() {
                 nat_port_delta: None,
                 nat_port_range: None,
                 rcp2_v2: false,
+                tcp_punch: false,
             },
         )
         .await
@@ -908,6 +920,7 @@ async fn claimed_device_id_mismatch_does_not_insert_or_mutate_store() {
                 nat_port_delta: None,
                 nat_port_range: None,
                 rcp2_v2: false,
+                tcp_punch: false,
             },
         )
         .await
@@ -947,6 +960,7 @@ async fn claimed_device_id_mismatch_does_not_insert_or_mutate_store() {
                 nat_port_delta: None,
                 nat_port_range: None,
                 rcp2_v2: false,
+                tcp_punch: false,
             },
         )
         .await

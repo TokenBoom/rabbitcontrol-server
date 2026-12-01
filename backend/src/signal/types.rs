@@ -28,6 +28,8 @@ pub const MAX_SESSION_ID_LEN: usize = 64;
 pub const MAX_NONCE_LEN: usize = 64;
 pub const MAX_LAN_ADDRS: usize = 16;
 pub const MAX_LAN_ADDR_LEN: usize = 64;
+pub const MAX_PUBLIC_TCP_ADDRS: usize = 4;
+pub const MAX_PUBLIC_TCP_ADDR_LEN: usize = 64;
 pub const MAX_HOSTNAME_LEN: usize = crate::store::MAX_HOSTNAME_LEN;
 pub const MAX_OS_LEN: usize = crate::store::MAX_OS_LEN;
 pub const MAX_APP_VERSION_LEN: usize = crate::store::MAX_APP_VERSION_LEN;
@@ -45,6 +47,8 @@ pub const DEFAULT_UDP_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 pub const DEFAULT_WOL_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(5);
 pub const DEFAULT_WOL_CALLER_RATE_LIMIT_MAX: usize = 10;
 pub const DEFAULT_WOL_CALLER_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
+pub const DEFAULT_TCP_PUNCH_PENDING_TTL: Duration = Duration::from_secs(15);
+pub const DEFAULT_MAX_PENDING_TCP_PUNCHES: usize = 4_096;
 pub const WOL_MAGIC_PACKET_LEN: usize = 102;
 pub const WOL_UDP_PORT: u16 = 9;
 pub const WOL_METHOD_ALREADY_ONLINE: &str = "already_online";
@@ -142,6 +146,17 @@ pub enum SignalMsg {
         nat_port_range: Option<[u16; 2]>,
         #[serde(default)]
         rcp2_v2: bool,
+        #[serde(default)]
+        tcp_punch: bool,
+    },
+    TcpProbe {
+        device_id: String,
+        probe_token: String,
+        nonce: String,
+    },
+    TcpProbeAck {
+        observed_tcp_addr: String,
+        nonce: String,
     },
     Registered {
         device_id: String,
@@ -323,6 +338,40 @@ pub enum SignalMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_os: Option<String>,
     },
+    TcpPunchOffer {
+        target_id: String,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
+        #[serde(default)]
+        public_tcp_addrs: Vec<String>,
+        #[serde(default)]
+        lan_tcp_addrs: Vec<String>,
+    },
+    TcpPunchRequest {
+        session_id: String,
+        peer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        peer_public_tcp_addrs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        peer_lan_tcp_addrs: Vec<String>,
+    },
+    TcpPunchCoord {
+        session_id: String,
+        role: String,
+        peer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        peer_public_tcp_addrs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        peer_lan_tcp_addrs: Vec<String>,
+        punch_secret: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_after_ms: Option<u16>,
+    },
     RelayAlloc {
         target_id: String,
         #[serde(default)]
@@ -380,6 +429,8 @@ pub enum SignalMsg {
     Error {
         code: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
 }
 
@@ -407,6 +458,8 @@ pub struct SignalConfig {
     pub public_udp_probe_alt_ip_addr: Option<String>,
     pub public_relay_addr: String,
     pub relay_fallback_after_ms: u16,
+    pub tcp_punch_pending_ttl: Duration,
+    pub max_pending_tcp_punches: usize,
     pub require_auth: bool,
 }
 
@@ -435,6 +488,8 @@ impl Default for SignalConfig {
             public_udp_probe_alt_ip_addr: None,
             public_relay_addr: "127.0.0.1:21117".to_string(),
             relay_fallback_after_ms: DEFAULT_RELAY_FALLBACK_AFTER_MS,
+            tcp_punch_pending_ttl: DEFAULT_TCP_PUNCH_PENDING_TTL,
+            max_pending_tcp_punches: DEFAULT_MAX_PENDING_TCP_PUNCHES,
             require_auth: true,
         }
     }

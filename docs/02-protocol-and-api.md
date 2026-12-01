@@ -51,8 +51,9 @@ Every message in both directions is length-prefixed:
 
 ### 2.2 Session Lifecycle
 
-1. Immediately after TCP connect, the client **MUST** send a `register` frame within the handshake timeout (default `10s`). Any other first frame is rejected with `error` (`code = "expected_register"`) and the connection is closed.
-2. The server resolves/issues a permanent 9-digit `device_id` (`100000000..=999999999`) idempotently by `device_key` via `DeviceStore`.
+1. Immediately after TCP/TLS connect, the client **MUST** send either `register` (for a long-lived signaling session) or `tcp_probe` (for a short-lived Scheme A TCP endpoint discovery probe) as its first frame within the handshake timeout (default `10s`). Any other first frame is rejected with `error` (`code = "expected_register"`) and the connection is gracefully shut down.
+   - When the first frame is `tcp_probe`, the server applies per-IP sliding-window rate limiting before authentication, validates `device_id` / `nonce` / `probe_token`, verifies `probe_token` in constant time against the online peer's `udp_probe_token`, replies with `tcp_probe_ack` (or `error`) and immediately shuts down the probe connection without altering `ActivePeer`, sending `kicked`, or touching `EphemeralStore`.
+2. For `register`, the server resolves/issues a permanent 9-digit `device_id` (`100000000..=999999999`) idempotently by `device_key` via `DeviceStore`.
    - If the device is marked `disabled = true`, the server replies with `error` (`code = "device_disabled"`) and closes the connection.
    - If the client also supplied `device_id` and it does not match the stored `device_id` for `device_key`, the server replies with `error` (`code = "device_id_mismatch"`) and closes.
    - If another TCP connection is already registered under the same `device_id`, the older connection is sent `kicked` (`reason = "replaced_by_new_connection"`) and closed.
@@ -87,7 +88,8 @@ Every message in both directions is length-prefixed:
   "nat_type": "cone",
   "nat_port_delta": 0,
   "nat_port_range": [10000, 20000],
-  "rcp2_v2": true
+  "rcp2_v2": true,
+  "tcp_punch": true
 }
 ```
 
@@ -103,7 +105,40 @@ Every message in both directions is length-prefixed:
 - `nat_port_delta` (optional `i16`): observed sequential NAT port allocation step, clamped to `-1024..=1024`.
 - `nat_port_range` (optional `[u16; 2]`): observed NAT port allocation range hint `[min, max]` (`1 <= min <= max <= 65535`; invalid ranges or `0` ports are safely ignored as `None`).
 - `rcp2_v2` (optional bool, default `false`): declares support for `RCP2 v2` 48-byte HMAC-SHA256 authenticated punch packets; omitted by legacy (`< v0.2.5`) clients and treated as `false`.
+- `tcp_punch` (optional bool, default `false`): declares support for bilateral TCP simultaneous-open hole punching (`tcp_punch_offer` / `tcp_punch_request` / `tcp_punch_coord`). Omitted by legacy clients and treated as `false`.
 - `device_status_changed` broadcasts and `/api/v1/me/devices`, `/api/v1/devices` views also expose `app_version`, `arch`, `cpu_model`, `mac_address` (falling back to normalized `mac_addr` when `mac_address` is empty), `total_memory_mb`, `os_version`, `gpu_model`, `allow_remote_assist`, `allow_remote_control`, and `wol_capable` (`wol_enabled && valid(mac_addr)`). The internal WoL key `mac_addr` itself is **never** serialized in device list or status broadcasts.
+
+#### `tcp_probe` (Client -> Server, short-lived `:21116/tcp` Scheme A probe)
+
+Sent as the **first and only frame** on a separate short-lived TLS/TCP signaling connection bound to a candidate local TCP port (`SO_REUSEADDR` / `SO_REUSEPORT`) so a peer can observe its NAT-mapped public TCP `IP:Port` without disrupting its registered signaling session.
+
+```json
+{
+  "type": "tcp_probe",
+  "device_id": "123456789",
+  "probe_token": "0123456789abcdef0123456789abcdef",
+  "nonce": "a1b2c3d4"
+}
+```
+
+- **Pre-auth rate limiting**: evaluated **before** authentication via a dedicated bounded per-canonical-IP sliding window (`tcp_probe_rate_limits`, bounded to `16_384` tracked IPs, using the same window/limit as UDP probes); excess requests receive `error` (`code = "rate_limited"`) followed by graceful shutdown.
+- **Validation**: `device_id` must normalize to a valid 9-digit device ID (`100000000..=999999999`), `nonce` must be `1..=64` printable non-whitespace ASCII bytes (`is_ascii_graphic()`), and `probe_token` must be exactly 32 ASCII hex characters (16 bytes). Validation failures return `error` (`code = "invalid_payload"`) and gracefully shut down.
+- **Authentication**: looks up the currently online `ActivePeer` and compares `probe_token` against `ActivePeer.udp_probe_token` using constant-time byte comparison (`constant_time_eq_bytes`). Offline/unknown peers or mismatched tokens receive `error` (`code = "unauthorized"`) and graceful shutdown.
+- **Side-effect free**: never overwrites `ActivePeer`, never kicks the existing signaling connection, and never modifies `EphemeralStore`.
+
+#### `tcp_probe_ack` (Server -> Client, short-lived probe response)
+
+```json
+{
+  "type": "tcp_probe_ack",
+  "observed_tcp_addr": "203.0.113.10:54321",
+  "nonce": "a1b2c3d4"
+}
+```
+
+- `observed_tcp_addr`: canonicalized remote `SocketAddr` observed by `:21116/tcp` (IPv4-mapped IPv6 addresses normalized to IPv4).
+- `nonce`: echoed verbatim from `tcp_probe`.
+- After flushing `tcp_probe_ack`, the server immediately shuts down the probe stream cleanly.
 
 #### `update_assist_state` (Client -> Server)
 
@@ -382,6 +417,80 @@ Initiates P2P hole-punching coordination with `target_id`.
 - `takeover` (bool, `#[serde(default)]`): `true` only when a same-account owner requested takeover (`connect_request.takeover == true`); always `false` for non-owner sessions.
 - `peer_hostname` / `peer_os` (optional strings, omitted when empty/`None`): remote peer's registered hostname and OS identifier (allowing the host to render controller metadata immediately on takeover/approval prompts).
 
+#### `tcp_punch_offer` (Client / Host -> Server)
+
+Initiates or completes bilateral TCP simultaneous-open hole-punching coordination for `session_id` between two online peers that both declared `register.tcp_punch == true`.
+
+```json
+{
+  "type": "tcp_punch_offer",
+  "target_id": "987654321",
+  "session_id": "f3a1c9...",
+  "nonce": "track-a-01",
+  "public_tcp_addrs": ["203.0.113.10:54321", "[2001:db8::10]:54322"],
+  "lan_tcp_addrs": ["192.168.1.10:54321"]
+}
+```
+
+- **Validation & rate limiting**:
+  - `target_id` must normalize to a valid 9-digit device ID (`invalid_payload`) and must not equal the caller's own ID (`self_connect`).
+  - `session_id` must be `1..=64` printable non-whitespace ASCII bytes (`invalid_payload`).
+  - `nonce` (optional string, omitted when `None`): per-attempt correlation token allowing concurrent or retried TCP punch tracks under the same `session_id` without cross-track overwrite. When present, leading/trailing ASCII spaces are trimmed; empty strings, control/NUL characters, whitespace, non-ASCII characters, or lengths `> 64` bytes are rejected (`invalid_payload`).
+  - `public_tcp_addrs` (optional array, default `[]`): at most `4` entries; each entry `1..=64` bytes, valid `SocketAddr`, non-zero port, non-unspecified IP (after IPv4-mapped IPv6 canonicalization to IPv4), deduplicated in order (`invalid_payload`).
+  - `lan_tcp_addrs` (optional array, default `[]`): validated using the same rules as `lan_addrs` (≤ `16` entries, each `1..=64` printable non-whitespace ASCII bytes; `invalid_payload`).
+  - Shares `connect_rate_limits` per caller (`rate_limited`) and refreshes the caller's online TTL in `EphemeralStore`.
+  - Every `error` emitted by `tcp_punch_offer` carries `session_id` set to the trimmed request `session_id` (or omitted when the request `session_id` is empty, in which case `message` includes `"tcp_punch"`).
+- **Capability & authorization gates**:
+  - Target must be online (otherwise `error` `code = "peer_offline"`).
+  - Both peers must have declared `register.tcp_punch == true` (otherwise `error` `code = "invalid_payload"`).
+  - Evaluates `authorize_peer_connection` strictly in the `(initiator, responder)` direction so a controller-only initiator with `allow_remote_control == false` can complete coordination when the authorized responder replies with its matching `tcp_punch_offer`.
+- **Two-step bounded coordination** (`PendingTcpPunchStore`, keyed by canonical `(session_id, nonce.unwrap_or_default(), min(a, b), max(a, b))`, default TTL `15s`, default cap `4_096` entries; O(1) per-peer index `by_peer` for disconnect/kick/replacement purge, lazy TTL on lookup, amortized FIFO expiry sweep & oldest eviction at capacity, and `initiator_conn_id` + Dekker post-insert validation against concurrent disconnect/kick/reconnect):
+  1. **First offer from initiator A**: stores pending state (`initiator = A`, `initiator_conn_id`) and pushes `tcp_punch_request` to target B carrying A's validated TCP addresses and echoed `nonce`.
+  2. **Duplicate offer from initiator A (same connection)**: updates A's addresses and refreshes expiry in place, re-notifying B via `tcp_punch_request` without self-pairing.
+  3. **Matching offer from responder B (matching `initiator_conn_id`)**: consumes the pending entry, generates a shared 16-byte (32-char lowercase hex) `OsRng` `punch_secret`, computes RTT-aligned `start_after_ms` via `compute_punch_start_after_ms`, and pushes `tcp_punch_coord` (echoing `nonce`) to both peers (`role = "client"` to initiator A, `role = "host"` to responder B). Stale entries from a prior `initiator_conn_id` are never matched and are overwritten as a fresh initiator entry.
+
+#### `tcp_punch_request` (Server -> Responder Peer)
+
+Notifies the target peer that `peer_id` has offered TCP hole-punching candidates for `session_id` and invites a matching `tcp_punch_offer`.
+
+```json
+{
+  "type": "tcp_punch_request",
+  "session_id": "f3a1c9...",
+  "peer_id": "123456789",
+  "nonce": "track-a-01",
+  "peer_public_tcp_addrs": ["203.0.113.10:54321", "[2001:db8::10]:54322"],
+  "peer_lan_tcp_addrs": ["192.168.1.10:54321"]
+}
+```
+
+- `nonce` is echoed verbatim from the initiating `tcp_punch_offer` (omitted when `None`).
+- `peer_public_tcp_addrs` and `peer_lan_tcp_addrs` are omitted when empty (`skip_serializing_if = "Vec::is_empty"`).
+
+#### `tcp_punch_coord` (Server -> Both Peers)
+
+Delivered simultaneously to both peers once both sides have submitted matching `tcp_punch_offer` frames for the same `(session_id, nonce, pair)`.
+
+```json
+{
+  "type": "tcp_punch_coord",
+  "session_id": "f3a1c9...",
+  "role": "client",
+  "peer_id": "987654321",
+  "nonce": "track-a-01",
+  "peer_public_tcp_addrs": ["198.51.100.20:60123", "[2001:db8::20]:60124"],
+  "peer_lan_tcp_addrs": ["192.168.1.20:60123"],
+  "punch_secret": "0123456789abcdef0123456789abcdef",
+  "start_after_ms": 40
+}
+```
+
+- `role`: `"client"` for the initiating peer (first `tcp_punch_offer`) and `"host"` for the responding peer.
+- `nonce` (optional string): echoed verbatim from the matched `tcp_punch_offer` frames (omitted when `None`).
+- `peer_public_tcp_addrs` / `peer_lan_tcp_addrs`: canonicalized public and LAN TCP endpoints offered by the remote peer (omitted when empty).
+- `punch_secret`: 32-char lowercase hex encoding of a fresh 128-bit `OsRng` secret shared identically by both peers for TCP punch handshake authentication.
+- `start_after_ms` (optional `u16`): RTT-aligned launch delay (`clamp((rtt_slow - rtt_fast) / 2, 0, 500)` for the faster peer, `0` for the slower peer).
+
 #### `relay_alloc` (Client -> Server)
 
 Explicitly requests a fresh one-time TCP Relay token when P2P hole-punching fails or is bypassed.
@@ -500,11 +609,13 @@ Sent before the server terminates the TCP signaling connection (e.g., admin disa
 {
   "type": "error",
   "code": "invalid_payload",
-  "message": "target_id is required"
+  "message": "target_id is required",
+  "session_id": "f3a1c9..."
 }
 ```
 
-`code` uses the `snake_case` wire aliases generated from `TokenBoom/rabbitcontrol-spec` (`backend/src/generated/error_codes.rs::wire::*`); see **§8 Unified Error Code Contract** for the canonical mapping and backward-compatibility guarantees.
+- `code` uses the `snake_case` wire aliases generated from `TokenBoom/rabbitcontrol-spec` (`backend/src/generated/error_codes.rs::wire::*`); see **§8 Unified Error Code Contract** for the canonical mapping and backward-compatibility guarantees.
+- `session_id` (optional string, omitted when `None`): populated for session-scoped signaling errors (such as `tcp_punch_offer` errors) so clients running concurrent sessions/tracks can correlate errors without misattributing them to another session.
 
 ---
 
