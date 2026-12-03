@@ -179,6 +179,7 @@ async fn native_tcp_signaling_full_flow_and_kick() {
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -283,6 +284,7 @@ async fn native_tcp_signaling_full_flow_and_kick() {
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await

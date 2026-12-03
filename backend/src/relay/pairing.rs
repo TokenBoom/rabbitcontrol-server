@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use dashmap::mapref::entry::Entry;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch, OwnedSemaphorePermit};
 use tracing::{debug, info, warn};
 
@@ -17,9 +18,67 @@ use super::guards::{
 };
 use super::server::RelayServer;
 use super::types::{
-    is_stream_disconnected, read_handshake, send_reply_best_effort, write_reply, CancellationFlag,
-    RelayStream, REPLY_ERR, REPLY_OK, ROLE_HOST,
+    is_relay_stream_disconnected, read_handshake, send_reply_best_effort, write_reply,
+    CancellationFlag, RelayStream, MAX_PENDING_PREFETCH_BYTES, REPLY_ERR, REPLY_OK, ROLE_HOST,
 };
+
+enum WaitingPeerEvent {
+    Disconnected(Option<io::Error>),
+    StopMonitoring,
+    Continue,
+}
+
+async fn monitor_waiting_peer(
+    stream: &mut RelayStream,
+    pending_rx_buf: &mut Vec<u8>,
+) -> WaitingPeerEvent {
+    match stream {
+        RelayStream::Tls(tls) => {
+            let remaining = MAX_PENDING_PREFETCH_BYTES.saturating_sub(pending_rx_buf.len());
+            if remaining == 0 {
+                return WaitingPeerEvent::StopMonitoring;
+            }
+            let mut scratch = [0u8; 1024];
+            let read_len = remaining.min(scratch.len());
+            match tls.read(&mut scratch[..read_len]).await {
+                Ok(0) => WaitingPeerEvent::Disconnected(None),
+                Ok(n) => {
+                    pending_rx_buf.extend_from_slice(&scratch[..n]);
+                    if pending_rx_buf.len() >= MAX_PENDING_PREFETCH_BYTES {
+                        WaitingPeerEvent::StopMonitoring
+                    } else {
+                        WaitingPeerEvent::Continue
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    WaitingPeerEvent::Continue
+                }
+                Err(err) => WaitingPeerEvent::Disconnected(Some(err)),
+            }
+        }
+        RelayStream::Plain(tcp) => {
+            let mut peek_buf = [0u8; 1];
+            match tcp.peek(&mut peek_buf).await {
+                Ok(0) => WaitingPeerEvent::Disconnected(None),
+                Ok(_) => WaitingPeerEvent::StopMonitoring,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    WaitingPeerEvent::Continue
+                }
+                Err(err) => WaitingPeerEvent::Disconnected(Some(err)),
+            }
+        }
+    }
+}
 
 impl RelayServer {
     pub(super) async fn handle_relay_stream_inner(
@@ -252,7 +311,12 @@ impl RelayServer {
             }
         }
 
-        if self.was_kicked_since(&record.host_id, &record.client_id, connect_kick_seq) {
+        if self.was_kicked_since(
+            &record.session_id,
+            &record.host_id,
+            &record.client_id,
+            connect_kick_seq,
+        ) {
             drop(resolve_guard);
             debug!(%peer_addr, session_id = %record.session_id, "rejecting relay peer kicked during token resolve");
             send_reply_best_effort(&mut stream, REPLY_ERR).await;
@@ -260,11 +324,13 @@ impl RelayServer {
         }
 
         let wait_cancel = CancellationFlag::new();
+        let mut pending_rx_buf: Vec<u8> = Vec::new();
         let matched = {
             let wait_id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let (pair_tx, mut pair_rx) = oneshot::channel();
             let mut wait_guard = resolve_guard.into_waiting(
                 wait_id,
+                record.session_id.clone(),
                 role,
                 record.host_id.clone(),
                 record.client_id.clone(),
@@ -272,13 +338,30 @@ impl RelayServer {
                 pair_tx,
             );
 
+            // Dekker re-check after transitioning `Resolving -> Waiting` so a concurrent
+            // `kick_session` / `kick_device_sessions` cannot miss this newly inserted slot.
+            if self.was_kicked_since(
+                &record.session_id,
+                &record.host_id,
+                &record.client_id,
+                connect_kick_seq,
+            ) {
+                drop(wait_guard);
+                pair_rx.close();
+                if let Ok(mut orphan) = pair_rx.try_recv() {
+                    send_reply_best_effort(&mut orphan.stream, REPLY_ERR).await;
+                }
+                debug!(%peer_addr, session_id = %record.session_id, "rejecting relay peer kicked during waiting registration");
+                send_reply_best_effort(&mut stream, REPLY_ERR).await;
+                return;
+            }
+
             let deadline = tokio::time::sleep(self.config.pair_timeout);
             tokio::pin!(deadline);
             let shutdown_wait = self.shutdown.cancelled();
             tokio::pin!(shutdown_wait);
             let kicked_wait = wait_cancel.cancelled();
             tokio::pin!(kicked_wait);
-            let mut peek_buf = [0u8; 1];
             let mut monitor_peer = true;
 
             loop {
@@ -327,31 +410,18 @@ impl RelayServer {
                         send_reply_best_effort(&mut stream, REPLY_ERR).await;
                         return;
                     }
-                    peek_res = stream.tcp_ref().peek(&mut peek_buf), if monitor_peer => {
-                        match peek_res {
-                            Ok(0) => {
+                    ev = monitor_waiting_peer(&mut stream, &mut pending_rx_buf), if monitor_peer => {
+                        match ev {
+                            WaitingPeerEvent::Disconnected(None) => {
                                 drop(wait_guard);
                                 pair_rx.close();
                                 if let Ok(mut orphan) = pair_rx.try_recv() {
                                     send_reply_best_effort(&mut orphan.stream, REPLY_ERR).await;
                                 }
-                                debug!(%peer_addr, session_id = %record.session_id, "waiting relay peer disconnected (EOF)");
+                                debug!(%peer_addr, session_id = %record.session_id, "waiting relay peer disconnected (EOF / close_notify)");
                                 return;
                             }
-                            Ok(_) => {
-                                // Peer pipelined payload bytes before REPLY_OK; preserve them
-                                // untouched and stop polling peek to avoid busy-spinning.
-                                monitor_peer = false;
-                            }
-                            Err(err)
-                                if matches!(
-                                    err.kind(),
-                                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                                ) =>
-                            {
-                                continue;
-                            }
-                            Err(err) => {
+                            WaitingPeerEvent::Disconnected(Some(err)) => {
                                 drop(wait_guard);
                                 pair_rx.close();
                                 if let Ok(mut orphan) = pair_rx.try_recv() {
@@ -360,6 +430,10 @@ impl RelayServer {
                                 debug!(%peer_addr, session_id = %record.session_id, error = %err, "waiting relay peer disconnected");
                                 return;
                             }
+                            WaitingPeerEvent::StopMonitoring => {
+                                monitor_peer = false;
+                            }
+                            WaitingPeerEvent::Continue => {}
                         }
                     }
                 }
@@ -372,6 +446,7 @@ impl RelayServer {
             role,
             stream,
             matched.stream,
+            pending_rx_buf,
             permit,
             matched.permit,
             wait_cancel,
@@ -387,6 +462,7 @@ impl RelayServer {
         waiting_role: u8,
         mut waiting_stream: RelayStream,
         mut arriving_stream: RelayStream,
+        mut pending_rx_buf: Vec<u8>,
         waiting_permit: Option<OwnedSemaphorePermit>,
         arriving_permit: Option<OwnedSemaphorePermit>,
         cancel: CancellationFlag,
@@ -394,7 +470,12 @@ impl RelayServer {
     ) {
         if self.shutdown.is_cancelled()
             || cancel.is_cancelled()
-            || self.was_kicked_since(&record.host_id, &record.client_id, connect_kick_seq)
+            || self.was_kicked_since(
+                &record.session_id,
+                &record.host_id,
+                &record.client_id,
+                connect_kick_seq,
+            )
         {
             let _ = tokio::join!(
                 send_reply_best_effort(&mut waiting_stream, REPLY_ERR),
@@ -404,7 +485,8 @@ impl RelayServer {
         }
 
         // Register in `active_sessions` BEFORE delivering REPLY_OK and re-check the monotonic
-        // kick watermark so no concurrent `kick_device_sessions` can miss the Pending->Active transition.
+        // kick watermark so no concurrent `kick_session` / `kick_device_sessions` can miss the
+        // Pending->Active transition.
         let started_at = Utc::now();
         let run_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let bytes_up = Arc::new(AtomicU64::new(0));
@@ -424,7 +506,12 @@ impl RelayServer {
         );
         if self.shutdown.is_cancelled()
             || cancel.is_cancelled()
-            || self.was_kicked_since(&record.host_id, &record.client_id, connect_kick_seq)
+            || self.was_kicked_since(
+                &record.session_id,
+                &record.host_id,
+                &record.client_id,
+                connect_kick_seq,
+            )
         {
             active_guard.remove_now();
             let _ = tokio::join!(
@@ -436,7 +523,7 @@ impl RelayServer {
 
         // Verify the waiting peer is not already broken and deliver its 0x00 OK first so that,
         // if Peer 1 disconnected right at handoff, Peer 2 receives REPLY_ERR instead of a phantom session.
-        if is_stream_disconnected(waiting_stream.tcp_ref()) {
+        if is_relay_stream_disconnected(&mut waiting_stream, &mut pending_rx_buf).await {
             debug!(
                 session_id = %record.session_id,
                 "waiting peer already disconnected before REPLY_OK; notifying surviving peer"
@@ -497,27 +584,87 @@ impl RelayServer {
             "relay session paired and started"
         );
 
-        match (&mut host_stream, &mut client_stream) {
-            (RelayStream::Plain(host_tcp), RelayStream::Plain(client_tcp)) => {
-                #[cfg(target_os = "linux")]
-                {
-                    if let Err(err) = super::splice::splice_bidirectional(
-                        host_tcp,
-                        client_tcp,
-                        Arc::clone(&bytes_up),
-                        Arc::clone(&bytes_down),
-                        Arc::clone(&self.total_bytes_up),
-                        Arc::clone(&self.total_bytes_down),
-                        cancel.clone(),
-                        self.config.halfclose_grace,
-                    )
-                    .await
+        let mut prefetch_ok = true;
+        if !pending_rx_buf.is_empty() {
+            let prefetch_len = pending_rx_buf.len() as u64;
+            let dst = if waiting_role == ROLE_HOST {
+                &mut client_stream
+            } else {
+                &mut host_stream
+            };
+            let flush_res = tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "shutdown")),
+                _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
+                res = tokio::time::timeout(self.config.handshake_timeout, async {
+                    dst.write_all(&pending_rx_buf).await?;
+                    dst.flush().await
+                }) => match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "prefetch flush timed out")),
+                },
+            };
+            match flush_res {
+                Ok(()) => {
+                    if waiting_role == ROLE_HOST {
+                        bytes_up.fetch_add(prefetch_len, Ordering::Relaxed);
+                        self.total_bytes_up
+                            .fetch_add(prefetch_len, Ordering::Relaxed);
+                    } else {
+                        bytes_down.fetch_add(prefetch_len, Ordering::Relaxed);
+                        self.total_bytes_down
+                            .fetch_add(prefetch_len, Ordering::Relaxed);
+                    }
+                }
+                Err(err) => {
+                    debug!(
+                        session_id = %record.session_id,
+                        error = %err,
+                        "failed to flush prefetched waiting-peer bytes to complementary peer"
+                    );
+                    prefetch_ok = false;
+                }
+            }
+        }
+
+        if prefetch_ok {
+            match (&mut host_stream, &mut client_stream) {
+                (RelayStream::Plain(host_tcp), RelayStream::Plain(client_tcp)) => {
+                    #[cfg(target_os = "linux")]
                     {
-                        warn!(
-                            session_id = %record.session_id,
-                            error = %err,
-                            "linux splice(2) setup failed; falling back to userspace copy"
-                        );
+                        if let Err(err) = super::splice::splice_bidirectional(
+                            host_tcp,
+                            client_tcp,
+                            Arc::clone(&bytes_up),
+                            Arc::clone(&bytes_down),
+                            Arc::clone(&self.total_bytes_up),
+                            Arc::clone(&self.total_bytes_down),
+                            cancel.clone(),
+                            self.config.halfclose_grace,
+                        )
+                        .await
+                        {
+                            warn!(
+                                session_id = %record.session_id,
+                                error = %err,
+                                "linux splice(2) setup failed; falling back to userspace copy"
+                            );
+                            let _ = copy_bidirectional_pooled(
+                                host_tcp,
+                                client_tcp,
+                                Arc::clone(&bytes_up),
+                                Arc::clone(&bytes_down),
+                                Some(Arc::clone(&self.total_bytes_up)),
+                                Some(Arc::clone(&self.total_bytes_down)),
+                                cancel.clone(),
+                                self.config.halfclose_grace,
+                            )
+                            .await;
+                        }
+                    }
+
+                    #[cfg(not(target_os = "linux"))]
+                    {
                         let _ = copy_bidirectional_pooled(
                             host_tcp,
                             client_tcp,
@@ -531,12 +678,10 @@ impl RelayServer {
                         .await;
                     }
                 }
-
-                #[cfg(not(target_os = "linux"))]
-                {
+                (host, client) => {
                     let _ = copy_bidirectional_pooled(
-                        host_tcp,
-                        client_tcp,
+                        host,
+                        client,
                         Arc::clone(&bytes_up),
                         Arc::clone(&bytes_down),
                         Some(Arc::clone(&self.total_bytes_up)),
@@ -546,19 +691,6 @@ impl RelayServer {
                     )
                     .await;
                 }
-            }
-            (host, client) => {
-                let _ = copy_bidirectional_pooled(
-                    host,
-                    client,
-                    Arc::clone(&bytes_up),
-                    Arc::clone(&bytes_down),
-                    Some(Arc::clone(&self.total_bytes_up)),
-                    Some(Arc::clone(&self.total_bytes_down)),
-                    cancel.clone(),
-                    self.config.halfclose_grace,
-                )
-                .await;
             }
         }
 

@@ -85,6 +85,7 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -146,6 +147,7 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
             rcp2_v2: false,
             tcp_punch: false,
             active_controllers: Vec::new(),
+            active_controllers_updated_at: None,
         },
     );
     write_signal_frame(
@@ -159,6 +161,7 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -372,6 +375,7 @@ async fn punch_coord_delivers_alt_ip_secret_rtt_sync_and_nat_port_ranges() {
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -475,6 +479,7 @@ async fn punch_coord_delivers_alt_ip_secret_rtt_sync_and_nat_port_ranges() {
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -537,6 +542,7 @@ async fn punch_coord_delivers_alt_ip_secret_rtt_sync_and_nat_port_ranges() {
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -669,6 +675,7 @@ async fn punch_secret_requires_both_peers_rcp2_v2() {
                 nat_port_delta: None,
                 nat_port_range: None,
                 takeover: false,
+                connection_mode: None,
             },
         )
         .await

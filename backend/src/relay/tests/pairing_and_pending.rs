@@ -281,6 +281,7 @@ async fn h2_broken_waiting_peer_sends_err_to_surviving_peer() {
             ROLE_HOST,
             RelayStream::Plain(waiting_server_end),
             RelayStream::Plain(arriving_server_end),
+            Vec::new(),
             None,
             None,
             CancellationFlag::new(),

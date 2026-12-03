@@ -17,6 +17,7 @@ mod concurrency_and_limits;
 mod control_state;
 mod lifecycle;
 mod punch_sync_and_policy;
+mod server2_fixes;
 mod takeover;
 mod tcp_punch;
 mod udp_and_punch;

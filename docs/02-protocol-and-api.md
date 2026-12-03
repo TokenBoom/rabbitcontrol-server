@@ -239,6 +239,10 @@ Sent by a controlled host device whenever its list of active controller sessions
 - Validates entry count (≤ 32) and field lengths / printable constraints (rejecting invalid payloads with `error` `code = "invalid_payload"` without mutating state).
 - Updates the peer's in-memory `active_controllers` snapshot (reflected immediately in `/api/v1/me/devices` and `/api/v1/devices` `active_controllers` & `in_session`), refreshes online TTL, and broadcasts `device_control_state_changed` to same-account online peers.
 - Automatically cleared when the host disconnects, is kicked, or is replaced by a new signaling connection; if `active_controllers` was non-empty on disconnect/kick/replacement, the server automatically broadcasts `device_control_state_changed` with `active_controllers: []` to same-account online peers.
+- **Controller kick cross-cleanup & offline grace TTL**:
+  - Whenever a controller device is explicitly kicked via `kick_device` (admin disable, logout, password change, or device unbind), the server immediately removes any `active_controllers` entries matching that `controller_device_id` across online hosts and broadcasts updated `device_control_state_changed` frames to each affected host's same-account online peers.
+  - Same-device signaling reconnect/replacement and transient normal signaling disconnects do **not** immediately wipe a host's `active_controllers` so active P2P/LAN or relay media sessions survive brief signaling blips without losing `in_session` status.
+  - Entries whose `controller_device_id` is currently online on signaling or has an active relay session **never expire** (preventing false eviction of long-running sessions). If a non-empty `controller_device_id` disconnects normally, has no active relay session, and remains offline past the server's offline grace TTL (default `15s`), it is lazily pruned and `device_control_state_changed` is broadcast.
 
 #### `device_control_state_changed` (Server -> Same-Account Online Peers)
 
@@ -260,7 +264,7 @@ Sent by a controlled host device whenever its list of active controller sessions
 }
 ```
 
-Pushed to other online peers belonging to the same `owner_user_id` whenever a peer reports `control_state_report` or disconnects/is kicked/replaced while `active_controllers` is non-empty (in which case `active_controllers` is `[]`).
+Pushed to other online peers belonging to the same `owner_user_id` whenever a peer reports `control_state_report`, disconnects/is kicked/replaced while `active_controllers` is non-empty (in which case `active_controllers` is `[]`), or has a ghost controller entry removed due to explicit controller `kick_device` or offline grace TTL expiration.
 
 #### `force_disconnect_request` (Client -> Server)
 
@@ -364,18 +368,39 @@ Initiates P2P hole-punching coordination with `target_id`.
   "nat_type": "cone",
   "nat_port_delta": 0,
   "nat_port_range": [10000, 20000],
-  "takeover": false
+  "takeover": false,
+  "connection_mode": "auto"
 }
 ```
 
 - `nat_type` / `nat_port_delta` / `nat_port_range` (optional): updates the caller's in-memory NAT profile before issuing `punch_coord`.
 - `takeover` (optional bool, `#[serde(default)]`, default `false`): when `true` and caller belongs to the same authenticated `owner_user_id` as `target_id`, allows taking over an in-session host.
+- `connection_mode` (optional string, `#[serde(default)]`, default `"auto"`): accepted values `"auto"` | `"p2p_only"` | `"tcp_relay"`. When set to `"p2p_only"`, the server **does not** allocate a fallback relay token in `EphemeralStore`, and emits `relay_token = ""` with `relay_fallback_after_ms` omitted (`None`) in both `punch_coord` messages. Other values (`None` / `"auto"` / `"tcp_relay"`) preserve the default fallback relay allocation behavior.
 - **In-session & takeover gate**: after verifying `allow_remote_control` and `allow_remote_assist` / same-account ownership, if `!target.active_controllers.is_empty()`:
   - If the caller is already listed in `target.active_controllers` (same normalized `controller_device_id` reconnecting or switching route), the request is permitted.
   - Otherwise, if `takeover == false`, OR if the caller is **not** a same-account owner (`!is_owner_connection`, even when `takeover == true`), the server immediately rejects with `error` (`code = "target_in_session"`) without allocating a relay token or notifying the host.
   - Only a same-account owner with `takeover == true` is permitted to forward `takeover = true` in `punch_coord` to the host. (Non-owner requests always have `takeover` sanitized to `false`.)
 - If `target_id` is offline, the server responds only to the requester with `peer_offline`.
-- If `target_id` is online and authorized, the server reads both sides' observed public UDP endpoints (`get_public_udp` and dual-stack `get_public_udp_all`) from `EphemeralStore`, allocates a one-time fallback `relay_token` in `EphemeralStore`, generates a per-session 128-bit `OsRng` `punch_secret` **only when both peers declared `rcp2_v2 == true`** (otherwise `None`), computes synchronized `start_after_ms` from both peers' smoothed RTT estimates (falling back to `0` when unsampled), and pushes `punch_coord` to **both** the client (`role = "client"`) and target host (`role = "host"`).
+- If `target_id` is online and authorized, the server reads both sides' observed public UDP endpoints (`get_public_udp` and dual-stack `get_public_udp_all`) from `EphemeralStore`, allocates a one-time fallback `relay_token` in `EphemeralStore` (unless `connection_mode == "p2p_only"`), generates a per-session 128-bit `OsRng` `punch_secret` **only when both peers declared `rcp2_v2 == true`** (otherwise `None`), computes synchronized `start_after_ms` from both peers' smoothed RTT estimates (falling back to `0` when unsampled), and pushes `punch_coord` to **both** the client (`role = "client"`) and target host (`role = "host"`).
+
+#### `connect_cancel` (Client -> Server -> Target Host)
+
+Cancels an in-flight connection attempt (`session_id`) so the server immediately revokes any pending relay pairing and notifies the target host to abort `race_incoming_hello` and background hole punching.
+
+```json
+{
+  "type": "connect_cancel",
+  "session_id": "f3a1c9...",
+  "target_id": "987654321"
+}
+```
+
+- `session_id` (required string, 1..=64 printable non-whitespace ASCII bytes): identifier of the connection attempt to cancel; empty or invalid values return `error` (`code = "invalid_payload"`).
+- `target_id` (optional string, `#[serde(default)]`): target host device ID. When omitted, the server resolves it from recent connect session tracking if initiated by the caller.
+- **Authorization & anti-storm**:
+  - Subject to per-peer sliding-window rate limiting (`code = "rate_limited"`).
+  - Permitted only when the caller initiated `session_id` (tracked from `connect_request` / `relay_alloc`) or belongs to the same authenticated `owner_user_id` as `target_id`; unauthorized cross-account cancel requests are rejected with `error` (`code = "forbidden"`).
+- **Server action**: revokes any unconsumed `relay_token` associated with `session_id`, invokes `relay.kick_session(&session_id)` to immediately terminate any `pending` (or `active`) relay slot for `session_id`, and forwards `connect_cancel` to the target host if online.
 
 #### `punch_coord` (Server -> Both Peers)
 
@@ -413,7 +438,7 @@ Initiates P2P hole-punching coordination with `target_id`.
 - `self_nat_port_range` / `peer_nat_port_range` (optional `[u16; 2]`): validated NAT port range hints (`[min, max]`, `1 <= min <= max <= 65535`) for the recipient and peer respectively.
 - `punch_secret` (optional string, omitted when `None`): 32-char lowercase hex encoding of a per-session 128-bit `OsRng` secret shared identically by both `client` and `host` for `RCP2 v2` HMAC-SHA256 punch authentication. Issued **only** when both `client` and `host` declared `rcp2_v2 == true` during `register`; otherwise omitted (`None`) so mixed or legacy clients fall back to 29-byte `RCP2 v1` interoperability.
 - `start_after_ms` (optional `u16`): fast-side punch launch delay in milliseconds, computed as `clamp((rtt_slow - rtt_fast) / 2, 0, 500)` for the lower-RTT peer and `0` for the slower peer (unsampled peers fall back to `0` ms).
-- `relay_fallback_after_ms` (optional `u16`): synchronized delay threshold in milliseconds (default `400`) after which both peers concurrently initiate Relay-first dialing.
+- `relay_fallback_after_ms` (optional `u16`): synchronized delay threshold in milliseconds (default `400`) after which both peers concurrently initiate Relay-first dialing; omitted (`None`) when `connect_request.connection_mode == "p2p_only"` (alongside `relay_token = ""`).
 - `takeover` (bool, `#[serde(default)]`): `true` only when a same-account owner requested takeover (`connect_request.takeover == true`); always `false` for non-owner sessions.
 - `peer_hostname` / `peer_os` (optional strings, omitted when empty/`None`): remote peer's registered hostname and OS identifier (allowing the host to render controller metadata immediately on takeover/approval prompts).
 
@@ -701,10 +726,12 @@ Immediately after TCP connect, each peer sends the handshake frame within the ha
 | `token_len` | 1 B | Length of `token` in bytes (`1..=128`) |
 | `token` | `token_len` B | One-time UTF-8 `relay_token` issued by `punch_coord` or `relay_ready` |
 
-### 4.2 Server Reply (1 Byte)
+### 4.2 Server Reply (1 Byte) & Waiting-Peer Disconnect Detection
 
 - `0x00` (`OK`): Token validated and complementary peer (`host` + `client`) paired. Immediately after reading `0x00`, the TCP connection transitions into a raw full-duplex byte stream.
-- `0x01` (`ERR`): Handshake failed (invalid magic/role/token length, unknown/expired token, duplicate role, or pairing timeout). Server closes immediately after writing `0x01`.
+- `0x01` (`ERR`): Handshake failed (invalid magic/role/token length, unknown/expired token, duplicate role, session/device kicked, or pairing timeout). Server closes immediately after writing `0x01`.
+- **Immediate mTLS `close_notify` detection**: While the first peer is waiting in the `pending` queue over mandatory TLS 1.3 mTLS, the server monitors peer liveness at the TLS record layer into a bounded prefetch buffer (4096 B). Receiving TLS `close_notify` (`Ok(0)`) or a TLS/TCP error immediately releases the `pending` slot and exits without waiting for `pair_timeout` (`15s`). Any legitimate application bytes pipelined before `0x00` are preserved in the prefetch buffer and flushed to the complementary peer right after `0x00` before entering bidirectional forwarding.
+- **Session cancellation (`kick_session`)**: `RelayServer::kick_session(session_id)` (invoked by `DELETE /api/v1/sessions/:id` and `connect_cancel`) terminates both `active` forwarding sessions and `pending` waiting-for-pair entries matching `session_id`, recording a monotonic `session_kick_seq` watermark so concurrent `Resolving -> Waiting -> Active` handoffs cannot escape cancellation.
 
 ### 4.3 Forwarding Data Path
 
@@ -738,7 +765,7 @@ All responses — including malformed JSON, body-limit (`413`), and auth (`401`)
 | `GET` | `/api/v1/stats` | Admin | Server metrics: `online_count`, `registered_count`, `active_relay_sessions`, `total_relay_sessions`, `total_relay_bytes`, `total_bytes_up`, `total_bytes_down`, `punch_coord_count`, `ephemeral_backend`, `relay_engine`, `uptime_sec`, optional `udp_probe_alt_ip_addr` |
 | `GET` | `/api/v1/devices` | Admin | Paginated device list (`?q=<search>&status=online\|offline\|in_session\|all&limit=1..=500&offset=0..`; default `limit=100`, `offset=0`). Searches `device_id`, `hostname`, `os`, `device_group`, `alias`, and owner email (`owner_email`; excludes `device_key`). Invalid `status` always returns `400`. |
 | `GET` | `/api/v1/sessions` | Admin | List currently active TCP relay sessions (`session_id`, `host_id`, `client_id`, `started_at`, `duration_sec`, `bytes_up`, `bytes_down`, `engine`) |
-| `DELETE` | `/api/v1/sessions/:id` | Admin | Force-terminate an active relay session (`200 OK` or `404 Not Found`) |
+| `DELETE` | `/api/v1/sessions/:id` | Admin | Force-terminate an active or pending waiting-for-pair relay session matching `:id` (`200 OK` or `404 Not Found`) |
 | `DELETE` | `/api/v1/devices/:id` | Admin | Mark device `disabled = true`, kick online signaling peer (`reason = "disabled_by_admin"`), and terminate active relay sessions (`200 OK` or `404 Not Found`) |
 
 ### `POST /api/v1/devices/register`

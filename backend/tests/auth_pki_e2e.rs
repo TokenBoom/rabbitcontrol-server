@@ -983,6 +983,7 @@ async fn signaling_owner_grant_assist_gate_and_mtls_relay_enforcement() {
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -1037,6 +1038,7 @@ async fn signaling_owner_grant_assist_gate_and_mtls_relay_enforcement() {
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -1295,6 +1297,7 @@ async fn signaling_owner_grant_assist_gate_and_mtls_relay_enforcement() {
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -2388,6 +2391,7 @@ async fn two_layer_remote_control_policy_gates_android_self_control_assist_and_r
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -2472,6 +2476,7 @@ async fn two_layer_remote_control_policy_gates_android_self_control_assist_and_r
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -2522,6 +2527,7 @@ async fn two_layer_remote_control_policy_gates_android_self_control_assist_and_r
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -2570,6 +2576,7 @@ async fn two_layer_remote_control_policy_gates_android_self_control_assist_and_r
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -2674,6 +2681,7 @@ async fn two_layer_remote_control_policy_gates_android_self_control_assist_and_r
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -3158,6 +3166,7 @@ async fn e2e_multi_controller_sync_force_disconnect_and_rest_device_views() {
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -3178,6 +3187,7 @@ async fn e2e_multi_controller_sync_force_disconnect_and_rest_device_views() {
             nat_port_delta: None,
             nat_port_range: None,
             takeover: true,
+            connection_mode: None,
         },
     )
     .await
@@ -3234,6 +3244,7 @@ async fn e2e_multi_controller_sync_force_disconnect_and_rest_device_views() {
             nat_port_delta: None,
             nat_port_range: None,
             takeover: true,
+            connection_mode: None,
         },
     )
     .await

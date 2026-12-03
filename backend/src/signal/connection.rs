@@ -389,21 +389,30 @@ impl SignalHub {
     async fn cleanup_disconnected_peer(&self, device_id: &str, conn_id: u64) -> Option<ActivePeer> {
         // Cleanup (M4): serialized under per-device stripe lock so we only clear ephemeral
         // online status when this connection is still the active one.
-        let _guard = self.lock_device(device_id).await;
-        let removed = self
-            .peers
-            .remove_if(device_id, |_, peer| peer.conn_id == conn_id)
-            .map(|(_, p)| p);
-        if let Some(ref peer) = removed {
-            self.purge_pending_tcp_punches_for_peer(device_id);
-            if !self.peers.contains_key(device_id) {
-                if let Err(err) = self.ephemeral.remove_online(device_id).await {
-                    warn!(%device_id, error = %err, "failed to remove offline device from ephemeral store");
+        let removed = {
+            let _guard = self.lock_device(device_id).await;
+            let removed = self
+                .peers
+                .remove_if(device_id, |_, peer| peer.conn_id == conn_id)
+                .map(|(_, p)| p);
+            if removed.is_some() {
+                self.purge_pending_tcp_punches_for_peer(device_id);
+                if !self.peers.contains_key(device_id) {
+                    if let Err(err) = self.ephemeral.remove_online(device_id).await {
+                        warn!(%device_id, error = %err, "failed to remove offline device from ephemeral store");
+                    }
                 }
             }
+            removed
+        };
+        if let Some(ref peer) = removed {
             if !peer.active_controllers.is_empty() {
                 self.broadcast_device_control_state(peer.owner_user_id, device_id, Vec::new());
             }
+            // Normal signaling disconnects do NOT immediately purge this device from hosts'
+            // `active_controllers` so transient signaling blips during active P2P/LAN/relay
+            // media sessions preserve `in_session` across `offline_controller_grace_ttl`.
+            self.record_recent_peer_disconnect(device_id);
         }
         removed
     }

@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
@@ -40,6 +42,8 @@ impl SignalHub {
                 return;
             }
             peer.active_controllers = active_controllers.clone();
+            peer.active_controllers_updated_at =
+                (!peer.active_controllers.is_empty()).then(Instant::now);
             peer.owner_user_id
         };
         if let Err(err) = self

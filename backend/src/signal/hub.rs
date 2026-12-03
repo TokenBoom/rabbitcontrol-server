@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -13,20 +13,25 @@ use uuid::Uuid;
 use crate::auth::AuthAuthority;
 use crate::ephemeral::EphemeralStore;
 use crate::generated::error_codes::wire as err_code;
+use crate::relay::RelayServer;
 use crate::store::{normalize_device_id, AuthStore, DeviceStore};
 
 use super::codec_udp::update_smoothed_rtt_ms;
 use super::state::{
     apply_peer_nat_update, device_lock_index, ActivePeer, DeviceStatusBroadcast, PeerCancel,
-    PeerNatUpdate, PendingTcpPunchStore, SignalShutdown, DEVICE_LOCK_STRIPES,
+    PeerNatUpdate, PendingTcpPunchStore, RecentConnectSession, SignalShutdown, DEVICE_LOCK_STRIPES,
 };
-use super::types::{ActiveControllerSummary, SignalConfig, SignalMsg};
+use super::types::{
+    ActiveControllerSummary, SignalConfig, SignalMsg, DEFAULT_RECENT_CONNECT_SESSION_TTL,
+    MAX_RECENT_CONNECT_SESSIONS,
+};
 
 pub struct SignalHub {
     pub(super) device_store: Arc<dyn DeviceStore>,
     pub(super) auth_store: Option<Arc<dyn AuthStore>>,
     pub(super) auth_authority: Option<Arc<AuthAuthority>>,
     pub(super) ephemeral: Arc<dyn EphemeralStore>,
+    pub(super) relay_server: OnceLock<Arc<RelayServer>>,
     pub(super) peers: DashMap<String, ActivePeer>,
     device_locks: [Mutex<()>; DEVICE_LOCK_STRIPES],
     pub(super) connect_rate_limits: DashMap<String, VecDeque<Instant>>,
@@ -35,6 +40,8 @@ pub struct SignalHub {
     pub(super) wol_rate_limits: DashMap<String, VecDeque<Instant>>,
     pub(super) wol_caller_rate_limits: DashMap<String, VecDeque<Instant>>,
     pub(super) issued_relay_tokens: DashMap<String, Instant>,
+    pub(super) recent_connect_sessions: DashMap<String, RecentConnectSession>,
+    pub(super) recent_peer_disconnects: DashMap<String, Instant>,
     pub(super) pending_tcp_punches: std::sync::Mutex<PendingTcpPunchStore>,
     pub(super) conn_semaphore: Arc<Semaphore>,
     pub(super) shutdown: SignalShutdown,
@@ -59,6 +66,7 @@ impl SignalHub {
             auth_store: None,
             auth_authority: None,
             ephemeral,
+            relay_server: OnceLock::new(),
             peers: DashMap::new(),
             device_locks: std::array::from_fn(|_| Mutex::new(())),
             connect_rate_limits: DashMap::new(),
@@ -67,6 +75,8 @@ impl SignalHub {
             wol_rate_limits: DashMap::new(),
             wol_caller_rate_limits: DashMap::new(),
             issued_relay_tokens: DashMap::new(),
+            recent_connect_sessions: DashMap::new(),
+            recent_peer_disconnects: DashMap::new(),
             pending_tcp_punches: std::sync::Mutex::new(PendingTcpPunchStore::new()),
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
             shutdown: SignalShutdown::new(),
@@ -92,6 +102,7 @@ impl SignalHub {
             auth_store: Some(auth_store),
             auth_authority: Some(auth_authority),
             ephemeral,
+            relay_server: OnceLock::new(),
             peers: DashMap::new(),
             device_locks: std::array::from_fn(|_| Mutex::new(())),
             connect_rate_limits: DashMap::new(),
@@ -100,6 +111,8 @@ impl SignalHub {
             wol_rate_limits: DashMap::new(),
             wol_caller_rate_limits: DashMap::new(),
             issued_relay_tokens: DashMap::new(),
+            recent_connect_sessions: DashMap::new(),
+            recent_peer_disconnects: DashMap::new(),
             pending_tcp_punches: std::sync::Mutex::new(PendingTcpPunchStore::new()),
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
             shutdown: SignalShutdown::new(),
@@ -109,6 +122,46 @@ impl SignalHub {
             next_conn_id: AtomicU64::new(1),
             punch_coord_count: AtomicU64::new(0),
         }
+    }
+
+    /// Attach the co-located `RelayServer` so signaling can cross-check active relay sessions
+    /// and cancel pending/active relay pairings on `ConnectCancel`.
+    pub fn attach_relay_server(&self, relay: Arc<RelayServer>) {
+        let _ = self.relay_server.set(relay);
+    }
+
+    pub(super) fn record_recent_connect_session(
+        &self,
+        session_id: String,
+        caller_device_id: String,
+        target_device_id: String,
+        relay_token: Option<String>,
+    ) {
+        let now = Instant::now();
+        if self.recent_connect_sessions.len() >= MAX_RECENT_CONNECT_SESSIONS {
+            self.recent_connect_sessions.retain(|_, meta| {
+                now.saturating_duration_since(meta.created_at) < DEFAULT_RECENT_CONNECT_SESSION_TTL
+            });
+            if self.recent_connect_sessions.len() >= MAX_RECENT_CONNECT_SESSIONS {
+                if let Some(oldest_key) = self
+                    .recent_connect_sessions
+                    .iter()
+                    .min_by_key(|e| e.value().created_at)
+                    .map(|e| e.key().clone())
+                {
+                    self.recent_connect_sessions.remove(&oldest_key);
+                }
+            }
+        }
+        self.recent_connect_sessions.insert(
+            session_id,
+            RecentConnectSession {
+                caller_device_id,
+                target_device_id,
+                relay_token,
+                created_at: now,
+            },
+        );
     }
 
     pub fn config(&self) -> &SignalConfig {
@@ -162,12 +215,151 @@ impl SignalHub {
         self.peers.get(&norm).map(|p| p.connected_at)
     }
 
+    pub(super) fn record_recent_peer_disconnect(&self, device_id: &str) {
+        let norm = normalize_device_id(device_id);
+        if norm.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if self.recent_peer_disconnects.len() >= MAX_RECENT_CONNECT_SESSIONS {
+            let grace = self.config.offline_controller_grace_ttl;
+            self.recent_peer_disconnects
+                .retain(|_, ts| now.saturating_duration_since(*ts) < grace);
+            if self.recent_peer_disconnects.len() >= MAX_RECENT_CONNECT_SESSIONS {
+                if let Some(oldest) = self
+                    .recent_peer_disconnects
+                    .iter()
+                    .min_by_key(|e| *e.value())
+                    .map(|e| e.key().clone())
+                {
+                    self.recent_peer_disconnects.remove(&oldest);
+                }
+            }
+        }
+        self.recent_peer_disconnects.insert(norm, now);
+    }
+
+    pub(super) fn clear_recent_peer_disconnect(&self, device_id: &str) {
+        let norm = normalize_device_id(device_id);
+        if !norm.is_empty() {
+            self.recent_peer_disconnects.remove(&norm);
+        }
+    }
+
+    fn is_controller_entry_live(
+        &self,
+        ctrl: &ActiveControllerSummary,
+        updated_at: Option<Instant>,
+    ) -> bool {
+        let norm_ctrl = normalize_device_id(&ctrl.controller_device_id);
+        if norm_ctrl.is_empty() {
+            return true;
+        }
+        if self.peers.contains_key(&norm_ctrl) {
+            return true;
+        }
+        if self
+            .relay_server
+            .get()
+            .is_some_and(|relay| relay.is_device_in_session(&norm_ctrl))
+        {
+            return true;
+        }
+        let offline_since = self
+            .recent_peer_disconnects
+            .get(&norm_ctrl)
+            .map(|ts| *ts)
+            .or(updated_at);
+        offline_since.is_some_and(|ts| ts.elapsed() < self.config.offline_controller_grace_ttl)
+    }
+
     pub fn peer_active_controllers(&self, device_id: &str) -> Vec<ActiveControllerSummary> {
         let norm = normalize_device_id(device_id);
-        self.peers
-            .get(&norm)
-            .map(|p| p.active_controllers.clone())
-            .unwrap_or_default()
+        let Some((snapshot, updated_at)) = self.peers.get(&norm).map(|p| {
+            (
+                p.active_controllers.clone(),
+                p.active_controllers_updated_at,
+            )
+        }) else {
+            return Vec::new();
+        };
+        if snapshot.is_empty() {
+            return Vec::new();
+        }
+
+        let live: Vec<ActiveControllerSummary> = snapshot
+            .iter()
+            .filter(|c| self.is_controller_entry_live(c, updated_at))
+            .cloned()
+            .collect();
+        if live.len() == snapshot.len() {
+            return live;
+        }
+
+        let broadcast_update = {
+            if let Some(mut peer) = self.peers.get_mut(&norm) {
+                if peer.active_controllers_updated_at == updated_at {
+                    peer.active_controllers = live.clone();
+                    peer.active_controllers_updated_at = (!live.is_empty()).then(Instant::now);
+                    Some((peer.owner_user_id, live.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((owner_user_id, updated)) = broadcast_update {
+            self.broadcast_device_control_state(owner_user_id, &norm, updated);
+        }
+        live
+    }
+
+    /// Immediately remove any `active_controllers` entries referencing `controller_device_id`
+    /// across all online host peers and broadcast `DeviceControlStateChanged` outside all locks.
+    /// Uses a read-only pre-scan before targeted per-host `get_mut` to minimize shard write-lock contention.
+    pub(super) fn purge_disconnected_controller_from_peers(&self, controller_device_id: &str) {
+        let norm_ctrl = normalize_device_id(controller_device_id);
+        if norm_ctrl.is_empty() {
+            return;
+        }
+        let matched_hosts: Vec<String> = self
+            .peers
+            .iter()
+            .filter_map(|entry| {
+                let host_id = entry.key();
+                if host_id == &norm_ctrl {
+                    return None;
+                }
+                let has_match = entry.value().active_controllers.iter().any(|c| {
+                    !c.controller_device_id.is_empty()
+                        && normalize_device_id(&c.controller_device_id) == norm_ctrl
+                });
+                has_match.then(|| host_id.clone())
+            })
+            .collect();
+        if matched_hosts.is_empty() {
+            return;
+        }
+        let mut updates: Vec<(Option<Uuid>, String, Vec<ActiveControllerSummary>)> =
+            Vec::with_capacity(matched_hosts.len());
+        for host_id in matched_hosts {
+            if let Some(mut peer) = self.peers.get_mut(&host_id) {
+                let before = peer.active_controllers.len();
+                peer.active_controllers.retain(|c| {
+                    c.controller_device_id.is_empty()
+                        || normalize_device_id(&c.controller_device_id) != norm_ctrl
+                });
+                if peer.active_controllers.len() != before {
+                    peer.active_controllers_updated_at =
+                        (!peer.active_controllers.is_empty()).then(Instant::now);
+                    updates.push((peer.owner_user_id, host_id, peer.active_controllers.clone()));
+                }
+            }
+        }
+        for (owner_user_id, host_id, active_controllers) in updates {
+            self.broadcast_device_control_state(owner_user_id, &host_id, active_controllers);
+        }
     }
 
     /// Return the peer's smoothed signaling RTT estimate in milliseconds, falling back to `0`
@@ -375,14 +567,14 @@ impl SignalHub {
             if let Err(err) = self.ephemeral.remove_online(&norm).await {
                 warn!(device_id = %norm, error = %err, "failed to remove kicked device from ephemeral store");
             }
-            if let Some((_, ref peer)) = removed {
-                if !peer.active_controllers.is_empty() {
-                    self.broadcast_device_control_state(peer.owner_user_id, &norm, Vec::new());
-                }
-            }
             removed
         };
         if let Some((_, peer)) = removed {
+            self.clear_recent_peer_disconnect(&norm);
+            if !peer.active_controllers.is_empty() {
+                self.broadcast_device_control_state(peer.owner_user_id, &norm, Vec::new());
+            }
+            self.purge_disconnected_controller_from_peers(&norm);
             let status = peer.to_owned_status();
             self.broadcast_user_device_status(status.as_broadcast(&norm, false));
             true

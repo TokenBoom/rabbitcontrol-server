@@ -49,6 +49,9 @@ pub const DEFAULT_WOL_CALLER_RATE_LIMIT_MAX: usize = 10;
 pub const DEFAULT_WOL_CALLER_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 pub const DEFAULT_TCP_PUNCH_PENDING_TTL: Duration = Duration::from_secs(15);
 pub const DEFAULT_MAX_PENDING_TCP_PUNCHES: usize = 4_096;
+pub const DEFAULT_OFFLINE_CONTROLLER_GRACE_TTL: Duration = Duration::from_secs(15);
+pub(super) const DEFAULT_RECENT_CONNECT_SESSION_TTL: Duration = Duration::from_secs(120);
+pub(super) const MAX_RECENT_CONNECT_SESSIONS: usize = 4_096;
 pub const WOL_MAGIC_PACKET_LEN: usize = 102;
 pub const WOL_UDP_PORT: u16 = 9;
 pub const WOL_METHOD_ALREADY_ONLINE: &str = "already_online";
@@ -298,6 +301,13 @@ pub enum SignalMsg {
         nat_port_range: Option<[u16; 2]>,
         #[serde(default)]
         takeover: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection_mode: Option<String>,
+    },
+    ConnectCancel {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
     },
     PunchCoord {
         session_id: String,
@@ -460,6 +470,7 @@ pub struct SignalConfig {
     pub relay_fallback_after_ms: u16,
     pub tcp_punch_pending_ttl: Duration,
     pub max_pending_tcp_punches: usize,
+    pub offline_controller_grace_ttl: Duration,
     pub require_auth: bool,
 }
 
@@ -490,6 +501,7 @@ impl Default for SignalConfig {
             relay_fallback_after_ms: DEFAULT_RELAY_FALLBACK_AFTER_MS,
             tcp_punch_pending_ttl: DEFAULT_TCP_PUNCH_PENDING_TTL,
             max_pending_tcp_punches: DEFAULT_MAX_PENDING_TCP_PUNCHES,
+            offline_controller_grace_ttl: DEFAULT_OFFLINE_CONTROLLER_GRACE_TTL,
             require_auth: true,
         }
     }

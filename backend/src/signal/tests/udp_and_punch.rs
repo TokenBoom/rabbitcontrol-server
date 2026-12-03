@@ -685,6 +685,7 @@ async fn dual_stack_udp_and_nat_fields_propagate_in_punch_coord() {
             nat_port_delta: Some(-5000),
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -970,6 +971,7 @@ async fn rcsp_v2_ipv4_then_ipv6_keeps_legacy_punch_coord_ipv4_while_preserving_d
             nat_port_delta: Some(0),
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await

@@ -3,7 +3,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use dashmap::DashMap;
@@ -23,6 +23,10 @@ use super::types::{
 };
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const SESSION_KICK_SEQ_PRUNE_THRESHOLD: usize = 1024;
+const MAX_SESSION_KICK_SEQ_ENTRIES: usize = 16_384;
+const SESSION_KICK_SEQ_PRUNE_INTERVAL_SECS: u64 = 1;
+const SESSION_KICK_SEQ_MIN_TTL: Duration = Duration::from_secs(60);
 
 pub struct RelayServer {
     pub(super) device_store: Arc<dyn DeviceStore>,
@@ -38,6 +42,10 @@ pub struct RelayServer {
     pub(super) active_session_count: AtomicUsize,
     pub(super) kick_seq: AtomicU64,
     pub(super) device_kick_seq: DashMap<String, u64>,
+    pub(super) session_kick_seq: DashMap<String, (u64, Instant)>,
+    pub(super) session_kick_seq_started_at: Instant,
+    pub(super) last_session_kick_prune_sec: AtomicU64,
+    pub(super) evicted_session_kick_floor: AtomicU64,
     pub(super) next_id: AtomicU64,
     pub(super) total_sessions: AtomicU64,
     pub(super) total_bytes_up: Arc<AtomicU64>,
@@ -65,6 +73,10 @@ impl RelayServer {
             active_session_count: AtomicUsize::new(0),
             kick_seq: AtomicU64::new(0),
             device_kick_seq: DashMap::new(),
+            session_kick_seq: DashMap::new(),
+            session_kick_seq_started_at: Instant::now(),
+            last_session_kick_prune_sec: AtomicU64::new(0),
+            evicted_session_kick_floor: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             total_sessions: AtomicU64::new(0),
             total_bytes_up: Arc::new(AtomicU64::new(0)),
@@ -129,13 +141,103 @@ impl RelayServer {
             .any(|entry| entry.host_id == norm || entry.client_id == norm)
     }
 
-    /// Force-terminate all active relay sessions matching `session_id`.
+    fn session_kick_seq_ttl(&self) -> Duration {
+        let base = self
+            .config
+            .pair_timeout
+            .max(self.config.handshake_timeout)
+            .saturating_mul(2)
+            .saturating_add(SESSION_KICK_SEQ_MIN_TTL);
+        base.max(SESSION_KICK_SEQ_MIN_TTL)
+    }
+
+    fn prune_session_kick_seq_if_needed(&self, now: Instant) {
+        let len = self.session_kick_seq.len();
+        if len < SESSION_KICK_SEQ_PRUNE_THRESHOLD {
+            return;
+        }
+        let over_hard_cap = len >= MAX_SESSION_KICK_SEQ_ENTRIES;
+        if !over_hard_cap {
+            let now_sec = now
+                .saturating_duration_since(self.session_kick_seq_started_at)
+                .as_secs();
+            let last_sec = self.last_session_kick_prune_sec.load(Ordering::Acquire);
+            if now_sec.saturating_sub(last_sec) < SESSION_KICK_SEQ_PRUNE_INTERVAL_SECS {
+                return;
+            }
+            if self
+                .last_session_kick_prune_sec
+                .compare_exchange(last_sec, now_sec, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+        }
+
+        let ttl = self.session_kick_seq_ttl();
+        self.session_kick_seq
+            .retain(|_, (_, recorded_at)| now.saturating_duration_since(*recorded_at) < ttl);
+
+        // Enforce hard cap by batch-evicting the oldest 25% of entries and advancing the
+        // monotonic `evicted_session_kick_floor` watermark so Dekker checks never miss a kick.
+        if self.session_kick_seq.len() >= MAX_SESSION_KICK_SEQ_ENTRIES {
+            let target_len = (MAX_SESSION_KICK_SEQ_ENTRIES * 3) / 4;
+            let mut entries: Vec<(String, u64, Instant)> = self
+                .session_kick_seq
+                .iter()
+                .map(|e| (e.key().clone(), e.value().0, e.value().1))
+                .collect();
+            if entries.len() > target_len {
+                let to_evict = entries.len() - target_len;
+                entries.select_nth_unstable_by_key(to_evict - 1, |(_, _, ts)| *ts);
+                let mut max_evicted_seq = 0u64;
+                for (key, seq, _) in entries.into_iter().take(to_evict) {
+                    if let Some((_, (removed_seq, _))) = self
+                        .session_kick_seq
+                        .remove_if(&key, |_, (cur_seq, _)| *cur_seq <= seq)
+                    {
+                        max_evicted_seq = max_evicted_seq.max(removed_seq);
+                    }
+                }
+                if max_evicted_seq > 0 {
+                    self.evicted_session_kick_floor
+                        .fetch_max(max_evicted_seq, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+
+    /// Force-terminate all active AND pending waiting relay sessions matching `session_id`,
+    /// recording a bounded monotonic per-session kick watermark so in-flight `Pending -> Active`
+    /// handoffs cannot slip through.
     pub fn kick_session(&self, session_id: &str) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        let seq = self.kick_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let now = Instant::now();
+        self.prune_session_kick_seq_if_needed(now);
+        self.session_kick_seq
+            .entry(session_id.to_string())
+            .and_modify(|(v, ts)| {
+                *v = (*v).max(seq);
+                *ts = now;
+            })
+            .or_insert((seq, now));
+
         let mut kicked = false;
         for entry in self.active_sessions.iter() {
             if entry.session_id == session_id {
                 entry.cancel.cancel();
                 kicked = true;
+            }
+        }
+        for entry in self.pending.iter() {
+            if let PendingSlot::Waiting(ref peer) = *entry.value() {
+                if peer.session_id == session_id {
+                    peer.cancel.cancel();
+                    kicked = true;
+                }
             }
         }
         kicked
@@ -168,10 +270,22 @@ impl RelayServer {
         kicked
     }
 
-    pub(super) fn was_kicked_since(&self, host_id: &str, client_id: &str, since_seq: u64) -> bool {
-        self.device_kick_seq
-            .get(host_id)
-            .is_some_and(|v| *v > since_seq)
+    pub(super) fn was_kicked_since(
+        &self,
+        session_id: &str,
+        host_id: &str,
+        client_id: &str,
+        since_seq: u64,
+    ) -> bool {
+        self.evicted_session_kick_floor.load(Ordering::Acquire) > since_seq
+            || self
+                .session_kick_seq
+                .get(session_id)
+                .is_some_and(|v| v.0 > since_seq)
+            || self
+                .device_kick_seq
+                .get(host_id)
+                .is_some_and(|v| *v > since_seq)
             || self
                 .device_kick_seq
                 .get(client_id)

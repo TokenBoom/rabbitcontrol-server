@@ -29,6 +29,7 @@ pub const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_HALFCLOSE_GRACE: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_PENDING: usize = 4096;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+pub(super) const MAX_PENDING_PREFETCH_BYTES: usize = 4096;
 
 #[cfg(not(target_os = "linux"))]
 const SOCKET_BUF_SIZE: usize = 512 * 1024;
@@ -164,15 +165,6 @@ pub(super) enum RelayStream {
     Tls(Box<TlsStream<TcpStream>>),
 }
 
-impl RelayStream {
-    pub(super) fn tcp_ref(&self) -> &TcpStream {
-        match self {
-            Self::Plain(s) => s,
-            Self::Tls(s) => s.get_ref().0,
-        }
-    }
-}
-
 impl AsyncRead for RelayStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -259,6 +251,49 @@ pub(super) fn is_stream_disconnected(stream: &TcpStream) -> bool {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return true,
+        }
+    }
+}
+
+/// Non-blocking disconnect check for a `RelayStream` (both plain TCP and mTLS).
+///
+/// For `RelayStream::Tls`, raw TCP `peek` cannot distinguish a TLS `close_notify` alert
+/// record from pipelined application ciphertext and cannot observe a `close_notify` already
+/// buffered inside `rustls`. Whenever `pending_rx_buf` has remaining capacity, this performs
+/// a single non-blocking TLS-layer `poll_read` (returning `false` immediately on `Pending`)
+/// to detect `close_notify` (`Ok(0)`) immediately while preserving any decrypted pipelined
+/// application bytes in `pending_rx_buf`. Only when `pending_rx_buf` is full does it fall
+/// back to raw TCP `peek`.
+pub(super) async fn is_relay_stream_disconnected(
+    stream: &mut RelayStream,
+    pending_rx_buf: &mut Vec<u8>,
+) -> bool {
+    match stream {
+        RelayStream::Plain(tcp) => is_stream_disconnected(tcp),
+        RelayStream::Tls(tls) => {
+            let remaining = MAX_PENDING_PREFETCH_BYTES.saturating_sub(pending_rx_buf.len());
+            if remaining == 0 {
+                return is_stream_disconnected(tls.get_ref().0);
+            }
+            let mut scratch = [0u8; 1024];
+            let read_len = remaining.min(scratch.len());
+            std::future::poll_fn(|cx| {
+                let mut read_buf = ReadBuf::new(&mut scratch[..read_len]);
+                match Pin::new(&mut **tls).poll_read(cx, &mut read_buf) {
+                    Poll::Pending => Poll::Ready(false),
+                    Poll::Ready(Ok(())) => {
+                        let filled = read_buf.filled();
+                        if filled.is_empty() {
+                            Poll::Ready(true)
+                        } else {
+                            pending_rx_buf.extend_from_slice(filled);
+                            Poll::Ready(false)
+                        }
+                    }
+                    Poll::Ready(Err(_)) => Poll::Ready(true),
+                }
+            })
+            .await
         }
     }
 }

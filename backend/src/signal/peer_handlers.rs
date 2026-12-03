@@ -213,6 +213,7 @@ impl SignalHub {
                 nat_port_delta,
                 nat_port_range,
                 takeover,
+                connection_mode,
             } => {
                 self.handle_connect_request(
                     device_id,
@@ -228,7 +229,18 @@ impl SignalHub {
                         nat_port_delta,
                         nat_port_range,
                         takeover,
+                        connection_mode,
                     },
+                )
+                .await;
+            }
+
+            SignalMsg::ConnectCancel {
+                session_id,
+                target_id,
+            } => {
+                self.handle_connect_cancel(
+                    device_id, conn_id, cancel, self_tx, session_id, target_id,
                 )
                 .await;
             }

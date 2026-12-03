@@ -284,6 +284,7 @@ async fn connect_request_and_relay_alloc_target_in_session_and_takeover_boundari
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -320,6 +321,7 @@ async fn connect_request_and_relay_alloc_target_in_session_and_takeover_boundari
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await
@@ -379,6 +381,7 @@ async fn connect_request_and_relay_alloc_target_in_session_and_takeover_boundari
                 nat_port_delta: None,
                 nat_port_range: None,
                 takeover,
+                connection_mode: None,
             },
         )
         .await
@@ -416,6 +419,7 @@ async fn connect_request_and_relay_alloc_target_in_session_and_takeover_boundari
             nat_port_delta: None,
             nat_port_range: None,
             takeover: true,
+            connection_mode: None,
         },
     )
     .await
@@ -494,6 +498,7 @@ async fn connect_request_and_relay_alloc_target_in_session_and_takeover_boundari
             nat_port_delta: None,
             nat_port_range: None,
             takeover: true,
+            connection_mode: None,
         },
     )
     .await

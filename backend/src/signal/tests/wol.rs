@@ -1080,6 +1080,7 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
             rcp2_v2: false,
             tcp_punch: false,
             active_controllers: Vec::new(),
+            active_controllers_updated_at: None,
         },
     );
     write_signal_frame(

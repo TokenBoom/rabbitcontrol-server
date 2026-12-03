@@ -22,6 +22,7 @@ pub(super) struct MatchedPeer {
 
 pub(super) struct PendingPeer {
     pub(super) wait_id: u64,
+    pub(crate) session_id: String,
     pub(super) role: u8,
     pub(super) expected_host_id: String,
     pub(super) expected_client_id: String,
@@ -117,6 +118,7 @@ impl PendingResolveGuard {
     pub(super) fn into_waiting(
         mut self,
         wait_id: u64,
+        session_id: String,
         role: u8,
         expected_host_id: String,
         expected_client_id: String,
@@ -128,6 +130,7 @@ impl PendingResolveGuard {
             self.token.clone(),
             PendingSlot::Waiting(PendingPeer {
                 wait_id,
+                session_id,
                 role,
                 expected_host_id,
                 expected_client_id,

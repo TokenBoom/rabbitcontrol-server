@@ -632,6 +632,7 @@ impl SignalHub {
                 rcp2_v2: input.rcp2_v2,
                 tcp_punch: input.tcp_punch,
                 active_controllers: Vec::new(),
+                active_controllers_updated_at: None,
             },
         ) {
             old_peer.cancel.kick(err_code::REPLACED_BY_NEW_CONNECTION);
@@ -643,6 +644,8 @@ impl SignalHub {
         } else {
             None
         };
+        // Clear any pending offline-grace disconnect marker now that this peer is back online.
+        self.clear_recent_peer_disconnect(&device_id);
         // Defense-in-depth: a newly activated connection must never inherit stale pending TCP punch entries.
         self.purge_pending_tcp_punches_for_peer(&device_id);
 
@@ -665,6 +668,8 @@ impl SignalHub {
             udp_probe_token: Some(udp_probe_token_hex),
             relay_addr: self.config.public_relay_addr.clone(),
         });
+
+        drop(_guard);
 
         if let Some(prev_owner) = replaced_owner_to_clear_ctrl {
             self.broadcast_device_control_state(Some(prev_owner), &device_id, Vec::new());

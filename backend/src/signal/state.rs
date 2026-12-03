@@ -244,6 +244,15 @@ pub(super) struct ActivePeer {
     pub(super) rcp2_v2: bool,
     pub(super) tcp_punch: bool,
     pub(super) active_controllers: Vec<ActiveControllerSummary>,
+    pub(super) active_controllers_updated_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RecentConnectSession {
+    pub(super) caller_device_id: String,
+    pub(super) target_device_id: String,
+    pub(super) relay_token: Option<String>,
+    pub(super) created_at: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

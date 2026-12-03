@@ -429,6 +429,7 @@ async fn h3_abort_active_session_cleans_up_active_sessions() {
         ROLE_HOST,
         RelayStream::Plain(host_server),
         RelayStream::Plain(client_server),
+        Vec::new(),
         None,
         None,
         CancellationFlag::new(),
@@ -719,4 +720,99 @@ async fn halfclose_grace_terminates_silent_opposite_peer() {
     drop(client);
     relay.shutdown_all().await;
     let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn kick_session_terminates_pending_waiting_peer_and_active_session() {
+    let store = Arc::new(MemoryDeviceStore::new());
+    let ephemeral = Arc::new(MemoryEphemeralStore::new());
+    let relay = Arc::new(RelayServer::new(
+        store,
+        ephemeral.clone(),
+        RelayConfig {
+            pair_timeout: Duration::from_secs(15),
+            ..RelayConfig::default()
+        },
+    ));
+
+    ephemeral
+        .put_relay_token(
+            "tok-kick-pending",
+            RelayTokenRecord {
+                session_id: "sess-kick-pending".into(),
+                host_id: "111111111".into(),
+                client_id: "222222222".into(),
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(relay.clone().serve_on_listener(listener));
+
+    let mut host = TcpStream::connect(addr).await.unwrap();
+    host.write_all(&encode_relay_handshake(ROLE_HOST, "tok-kick-pending").unwrap())
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while relay.stats().pending_handshakes == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("waiting peer should enter pending queue");
+
+    assert!(relay.kick_session("sess-kick-pending"));
+
+    let mut reply = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(2), host.read_exact(&mut reply))
+        .await
+        .expect("pending peer must receive REPLY_ERR immediately on kick_session")
+        .unwrap();
+    assert_eq!(reply[0], REPLY_ERR);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while relay.stats().pending_handshakes != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pending_handshakes must drop to 0 after kick_session");
+
+    assert!(!relay.kick_session("sess-kick-pending"));
+
+    relay.shutdown_all().await;
+    let _ = server_task.await;
+}
+
+#[test]
+fn session_kick_seq_enforces_hard_cap_and_evicted_floor_dekker_watermark() {
+    let store = Arc::new(MemoryDeviceStore::new());
+    let ephemeral = Arc::new(MemoryEphemeralStore::new());
+    let relay = RelayServer::new(store, ephemeral, RelayConfig::default());
+
+    let seq_before_first = relay.kick_seq.load(std::sync::atomic::Ordering::Acquire);
+    assert!(!relay.kick_session("sess-evict-0"));
+    for i in 1..16_500usize {
+        let _ = relay.kick_session(&format!("sess-evict-{i}"));
+    }
+
+    assert!(
+        relay.session_kick_seq.len() <= 16_384,
+        "session_kick_seq must remain bounded by MAX_SESSION_KICK_SEQ_ENTRIES, got {}",
+        relay.session_kick_seq.len()
+    );
+    assert!(
+        relay
+            .evicted_session_kick_floor
+            .load(std::sync::atomic::Ordering::Acquire)
+            > seq_before_first,
+        "evicted_session_kick_floor must advance when hard-cap eviction drops oldest entries"
+    );
+    // Even if `sess-evict-0` was evicted by hard cap, `was_kicked_since` MUST still return true
+    // for any peer whose connect_kick_seq predates the evicted watermark.
+    assert!(relay.was_kicked_since("sess-evict-0", "111111111", "222222222", seq_before_first));
 }

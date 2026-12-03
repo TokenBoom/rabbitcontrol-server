@@ -307,6 +307,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
         SignalMsg::ConnectRequest {
             target_id: victim_id.clone(),
@@ -317,6 +318,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
         SignalMsg::ConnectRequest {
             target_id: victim_id.clone(),
@@ -327,6 +329,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
         SignalMsg::ConnectRequest {
             target_id: victim_id.clone(),
@@ -337,6 +340,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
         SignalMsg::ConnectRequest {
             target_id: victim_id.clone(),
@@ -347,6 +351,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
         SignalMsg::RelayAlloc {
             target_id: victim_id.clone(),
@@ -440,6 +445,7 @@ async fn h6_rate_limit_token_cap_and_failed_delivery_token_cleanup() {
                 nat_port_delta: None,
                 nat_port_range: None,
                 takeover: false,
+                connection_mode: None,
             },
         )
         .await
@@ -627,6 +633,7 @@ async fn h6_rate_limit_token_cap_and_failed_delivery_token_cleanup() {
                 rcp2_v2: false,
                 tcp_punch: false,
                 active_controllers: Vec::new(),
+                active_controllers_updated_at: None,
             },
         );
 
@@ -642,6 +649,7 @@ async fn h6_rate_limit_token_cap_and_failed_delivery_token_cleanup() {
                 nat_port_delta: None,
                 nat_port_range: None,
                 takeover: false,
+                connection_mode: None,
             },
         )
         .await
@@ -979,6 +987,7 @@ async fn l5_default_online_ttl_exceeds_idle_timeout_and_activity_refreshes_ttl()
             nat_port_delta: None,
             nat_port_range: None,
             takeover: false,
+            connection_mode: None,
         },
     )
     .await

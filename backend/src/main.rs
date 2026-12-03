@@ -621,6 +621,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&ephemeral),
         RelayConfig::default(),
     ));
+    signal_hub.attach_relay_server(Arc::clone(&relay_server));
 
     let tls_enabled = !cfg.plain_http;
     let app_state = AppState {
