@@ -12,9 +12,17 @@ pub const UDP_PROBE_MAGIC: &[u8; 4] = b"RCSP";
 pub const UDP_ANSWER_MAGIC: &[u8; 4] = b"RCSA";
 pub const UDP_PROTO_VERSION: u8 = 1;
 pub const UDP_PROTO_VERSION_V2: u8 = 2;
+pub const UDP_PROTO_VERSION_V3: u8 = 3;
 pub const UDP_PROBE_LEN: usize = 22;
 pub const UDP_PROBE_TOKEN_LEN: usize = 16;
 pub const UDP_PROBE_V2_LEN: usize = 38;
+pub const UDP_PROBE_V3_LEN: usize = 39;
+pub const UDP_PROBE_V3_FLAG_REPLY_ALT_PORT: u8 = 0x01;
+pub const UDP_PROBE_V3_FLAG_REPLY_ALT_IP: u8 = 0x02;
+pub const UDP_PROBE_V3_FLAG_NO_PERSIST: u8 = 0x04;
+pub const UDP_PROBE_V3_ALLOWED_FLAGS_MASK: u8 = UDP_PROBE_V3_FLAG_REPLY_ALT_PORT
+    | UDP_PROBE_V3_FLAG_REPLY_ALT_IP
+    | UDP_PROBE_V3_FLAG_NO_PERSIST;
 pub const PUNCH_SECRET_LEN: usize = 16;
 pub const PUNCH_START_AFTER_MAX_MS: u16 = 500;
 pub const DEFAULT_RELAY_FALLBACK_AFTER_MS: u16 = 400;
@@ -147,6 +155,8 @@ pub enum SignalMsg {
         nat_port_delta: Option<i16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nat_port_range: Option<[u16; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nat_filtering: Option<String>,
         #[serde(default)]
         rcp2_v2: bool,
         #[serde(default)]
@@ -187,6 +197,8 @@ pub enum SignalMsg {
         nat_port_delta: Option<i16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nat_port_range: Option<[u16; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nat_filtering: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rtt_ms: Option<u32>,
     },
@@ -299,6 +311,8 @@ pub enum SignalMsg {
         nat_port_delta: Option<i16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nat_port_range: Option<[u16; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nat_filtering: Option<String>,
         #[serde(default)]
         takeover: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +343,8 @@ pub enum SignalMsg {
         self_nat_port_range: Option<[u16; 2]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_nat_port_range: Option<[u16; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_nat_filtering: Option<String>,
         peer_lan_addrs: Vec<String>,
         nonce: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

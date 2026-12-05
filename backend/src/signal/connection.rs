@@ -612,6 +612,7 @@ impl SignalHub {
             nat_type_opt: parsed.nat_type_opt,
             nat_port_delta_opt: parsed.nat_port_delta_opt,
             nat_port_range_opt: parsed.nat_port_range_opt,
+            nat_filtering_opt: parsed.nat_filtering_opt,
             rcp2_v2: parsed.rcp2_v2,
             tcp_punch: parsed.tcp_punch,
         };

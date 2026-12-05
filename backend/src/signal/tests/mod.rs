@@ -15,7 +15,9 @@ use super::{read_signal_frame, write_signal_frame, SignalHub, SignalMsg};
 mod codec_and_spec;
 mod concurrency_and_limits;
 mod control_state;
+mod filtering_probe;
 mod lifecycle;
+mod multi_egress;
 mod punch_sync_and_policy;
 mod server2_fixes;
 mod takeover;
@@ -46,6 +48,7 @@ async fn flood_peer_offline_to_stall(stream: &mut TcpStream) {
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rtt_ms: None,
         };
         if write_signal_frame(stream, &msg).await.is_err() {
@@ -147,6 +150,22 @@ impl EphemeralStore for GatedEphemeralStore {
         self.inner.get_public_udp_all(device_id).await
     }
 
+    async fn add_extra_public_udp(
+        &self,
+        device_id: &str,
+        addr: SocketAddr,
+        ttl: Duration,
+    ) -> Result<(), crate::ephemeral::EphemeralError> {
+        self.inner.add_extra_public_udp(device_id, addr, ttl).await
+    }
+
+    async fn clear_extra_public_udp(
+        &self,
+        device_id: &str,
+    ) -> Result<(), crate::ephemeral::EphemeralError> {
+        self.inner.clear_extra_public_udp(device_id).await
+    }
+
     async fn put_relay_token(
         &self,
         token: &str,
@@ -203,6 +222,7 @@ async fn register_peer_helper(
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
         },
@@ -249,6 +269,18 @@ impl EphemeralStore for SlowUdpEphemeralStore {
     }
     async fn get_public_udp_all(&self, device_id: &str) -> Result<Vec<SocketAddr>, EphemeralError> {
         self.inner.get_public_udp_all(device_id).await
+    }
+    async fn add_extra_public_udp(
+        &self,
+        device_id: &str,
+        addr: SocketAddr,
+        ttl: Duration,
+    ) -> Result<(), EphemeralError> {
+        tokio::time::sleep(self.udp_delay).await;
+        self.inner.add_extra_public_udp(device_id, addr, ttl).await
+    }
+    async fn clear_extra_public_udp(&self, device_id: &str) -> Result<(), EphemeralError> {
+        self.inner.clear_extra_public_udp(device_id).await
     }
     async fn put_relay_token(
         &self,
@@ -343,6 +375,7 @@ async fn register_authed_peer_helper(
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
         },

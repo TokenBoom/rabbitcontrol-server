@@ -24,6 +24,7 @@ struct HeartbeatParams {
     nat_type: Option<String>,
     nat_port_delta: Option<i16>,
     nat_port_range: Option<[u16; 2]>,
+    nat_filtering: Option<String>,
     rtt_ms: Option<u32>,
 }
 
@@ -127,6 +128,7 @@ impl SignalHub {
                 nat_type,
                 nat_port_delta,
                 nat_port_range,
+                nat_filtering,
                 rtt_ms,
             } => {
                 self.handle_heartbeat(
@@ -141,6 +143,7 @@ impl SignalHub {
                         nat_type,
                         nat_port_delta,
                         nat_port_range,
+                        nat_filtering,
                         rtt_ms,
                     },
                 )
@@ -212,6 +215,7 @@ impl SignalHub {
                 nat_type,
                 nat_port_delta,
                 nat_port_range,
+                nat_filtering,
                 takeover,
                 connection_mode,
             } => {
@@ -228,6 +232,7 @@ impl SignalHub {
                         nat_type,
                         nat_port_delta,
                         nat_port_range,
+                        nat_filtering,
                         takeover,
                         connection_mode,
                     },
@@ -365,6 +370,7 @@ impl SignalHub {
                         params.nat_type.as_deref(),
                         params.nat_port_delta,
                         params.nat_port_range,
+                        params.nat_filtering.as_deref(),
                     );
                     if let Some(sample_ms) = params.rtt_ms {
                         peer.smoothed_rtt_ms =

@@ -55,7 +55,7 @@ struct Args {
     #[arg(long, env = "RC_SIGNAL_ADDR", value_name = "ADDR")]
     signal: Option<String>,
 
-    /// Optional secondary UDP STUN-lite echo-only probe listen address [default: same IP as --signal, port+3 (e.g. [::]:21119); set "disabled" or "none" to disable]
+    /// Optional secondary UDP STUN-lite probe listen address (echoes RCSA and records authenticated multi-egress IPv4 candidates) [default: same IP as --signal, port+3 (e.g. [::]:21119); set "disabled" or "none" to disable]
     #[arg(
         long = "udp-probe-alt",
         env = "RC_UDP_PROBE_ALT_ADDR",

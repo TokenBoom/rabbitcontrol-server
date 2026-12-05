@@ -30,6 +30,7 @@ pub(super) struct ConnectRequestParams {
     pub(super) nat_type: Option<String>,
     pub(super) nat_port_delta: Option<i16>,
     pub(super) nat_port_range: Option<[u16; 2]>,
+    pub(super) nat_filtering: Option<String>,
     pub(super) takeover: bool,
     pub(super) connection_mode: Option<String>,
 }
@@ -354,11 +355,13 @@ impl SignalHub {
         let nat_update = if params.nat_type.is_some()
             || params.nat_port_delta.is_some()
             || params.nat_port_range.is_some()
+            || params.nat_filtering.is_some()
         {
             Some(PeerNatUpdate {
                 nat_type: params.nat_type,
                 nat_port_delta: params.nat_port_delta,
                 nat_port_range: params.nat_port_range,
+                nat_filtering: params.nat_filtering,
             })
         } else {
             None
@@ -375,6 +378,7 @@ impl SignalHub {
             client_nat_type,
             client_nat_port_delta,
             client_nat_port_range,
+            client_nat_filtering,
             client_rtt_ms,
             client_rcp2_v2,
             client_hostname,
@@ -390,6 +394,7 @@ impl SignalHub {
                         p.nat_type.clone(),
                         p.nat_port_delta,
                         p.nat_port_range,
+                        p.nat_filtering.clone(),
                         p.smoothed_rtt_ms.unwrap_or(0),
                         p.rcp2_v2,
                         p.hostname.clone(),
@@ -397,16 +402,19 @@ impl SignalHub {
                     )
                 });
             match snapshot {
-                Some((peer_lan, nt, delta, range, rtt, rcp2_v2, hostname, os)) => {
+                Some((peer_lan, nt, delta, range, filtering, rtt, rcp2_v2, hostname, os)) => {
                     let addrs = if !params.lan_addrs.is_empty() {
                         params.lan_addrs
                     } else {
                         peer_lan
                     };
-                    (addrs, nt, delta, range, rtt, rcp2_v2, hostname, os)
+                    (
+                        addrs, nt, delta, range, filtering, rtt, rcp2_v2, hostname, os,
+                    )
                 }
                 None => (
                     params.lan_addrs,
+                    None,
                     None,
                     None,
                     None,
@@ -461,6 +469,7 @@ impl SignalHub {
                 p.nat_type.clone(),
                 p.nat_port_delta,
                 p.nat_port_range,
+                p.nat_filtering.clone(),
                 p.smoothed_rtt_ms.unwrap_or(0),
                 p.rcp2_v2,
                 p.hostname.clone(),
@@ -474,6 +483,7 @@ impl SignalHub {
             host_nat_type,
             host_nat_port_delta,
             host_nat_port_range,
+            host_nat_filtering,
             host_rtt_ms,
             host_rcp2_v2,
             host_hostname,
@@ -546,6 +556,7 @@ impl SignalHub {
             peer_nat_port_delta: host_nat_port_delta,
             self_nat_port_range: client_nat_port_range,
             peer_nat_port_range: host_nat_port_range,
+            peer_nat_filtering: host_nat_filtering,
             peer_lan_addrs: host_lan_addrs,
             nonce: nonce.clone(),
             punch_secret: punch_secret.clone(),
@@ -571,6 +582,7 @@ impl SignalHub {
             peer_nat_port_delta: client_nat_port_delta,
             self_nat_port_range: host_nat_port_range,
             peer_nat_port_range: client_nat_port_range,
+            peer_nat_filtering: client_nat_filtering,
             peer_lan_addrs: client_lan_addrs,
             nonce,
             punch_secret,

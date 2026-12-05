@@ -19,6 +19,7 @@ const REDIS_ONLINE_PREFIX: &str = "rc:online:";
 const REDIS_ONLINE_ZSET: &str = "rc:online_zset";
 const REDIS_UDP_PREFIX: &str = "rc:udp:";
 const REDIS_UDP4_PREFIX: &str = "rc:udp4:";
+const REDIS_UDP4_EXTRA_PREFIX: &str = "rc:udp4_extra:";
 const REDIS_UDP6_PREFIX: &str = "rc:udp6:";
 const REDIS_TOKEN_PREFIX: &str = "rc:token:";
 const REDIS_ALLOW_REGISTRATION_KEY: &str = "rc:setting:allow_registration";
@@ -26,6 +27,11 @@ const REDIS_REVOKED_CERT_PREFIX: &str = "rc:revoked_cert:";
 
 pub const DEFAULT_MAX_RELAY_TOKENS: usize = 16_384;
 pub const DEFAULT_SETTINGS_CACHE_TTL: Duration = Duration::from_secs(60);
+pub const MAX_EXTRA_PUBLIC_V4: usize = 3;
+pub const DRIFT_OLD_PRIMARY_TTL_CAP: Duration = Duration::from_secs(60);
+
+#[path = "ephemeral_redis_udp.rs"]
+mod redis_udp;
 
 const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REDIS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -73,6 +79,17 @@ pub trait EphemeralStore: Send + Sync {
     async fn get_public_udp(&self, device_id: &str) -> Result<Option<SocketAddr>, EphemeralError>;
     async fn get_public_udp_all(&self, device_id: &str) -> Result<Vec<SocketAddr>, EphemeralError> {
         Ok(self.get_public_udp(device_id).await?.into_iter().collect())
+    }
+    async fn add_extra_public_udp(
+        &self,
+        _device_id: &str,
+        _addr: SocketAddr,
+        _ttl: Duration,
+    ) -> Result<(), EphemeralError> {
+        Ok(())
+    }
+    async fn clear_extra_public_udp(&self, _device_id: &str) -> Result<(), EphemeralError> {
+        Ok(())
     }
 
     async fn put_relay_token(
@@ -129,16 +146,46 @@ pub trait EphemeralStore: Send + Sync {
     async fn health_check(&self) -> Result<(), EphemeralError>;
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct PublicUdpSlot {
     v4: Option<(SocketAddr, Instant)>,
     v6: Option<(SocketAddr, Instant)>,
+    extra_v4: Vec<(SocketAddr, Instant)>,
     latest_is_v4: bool,
 }
 
 impl PublicUdpSlot {
+    fn is_empty(&self) -> bool {
+        self.v4.is_none() && self.v6.is_none() && self.extra_v4.is_empty()
+    }
+
     fn is_all_expired(&self, now: Instant) -> bool {
-        self.v4.is_none_or(|(_, exp)| exp <= now) && self.v6.is_none_or(|(_, exp)| exp <= now)
+        self.v4.is_none_or(|(_, exp)| exp <= now)
+            && self.v6.is_none_or(|(_, exp)| exp <= now)
+            && !self.extra_v4.iter().any(|(_, exp)| *exp > now)
+    }
+
+    fn prune_extra(&mut self, now: Instant) {
+        self.extra_v4.retain(|(_, exp)| *exp > now);
+    }
+
+    fn upsert_extra_v4(&mut self, addr: SocketAddr, expires_at: Instant, now: Instant) {
+        self.prune_extra(now);
+        if let Some(entry) = self.extra_v4.iter_mut().find(|(a, _)| a.ip() == addr.ip()) {
+            *entry = (addr, expires_at);
+        } else {
+            self.extra_v4.push((addr, expires_at));
+        }
+        while self.extra_v4.len() > MAX_EXTRA_PUBLIC_V4 {
+            if let Some((min_idx, _)) = self
+                .extra_v4
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, exp))| *exp)
+            {
+                self.extra_v4.remove(min_idx);
+            }
+        }
     }
 }
 
@@ -181,14 +228,17 @@ impl MemoryEphemeralStore {
         self.max_relay_tokens
     }
 
-    fn compute_expiry(ttl: Duration) -> Result<Option<Instant>, EphemeralError> {
+    fn compute_expiry_from(now: Instant, ttl: Duration) -> Result<Option<Instant>, EphemeralError> {
         if ttl.is_zero() {
             return Ok(None);
         }
-        Instant::now()
-            .checked_add(ttl)
+        now.checked_add(ttl)
             .map(Some)
             .ok_or(EphemeralError::InvalidTtl("TTL overflows monotonic clock"))
+    }
+
+    fn compute_expiry(ttl: Duration) -> Result<Option<Instant>, EphemeralError> {
+        Self::compute_expiry_from(Instant::now(), ttl)
     }
 
     /// Purge all expired entries across online devices, UDP endpoints, relay tokens,
@@ -203,7 +253,8 @@ impl MemoryEphemeralStore {
             if slot.v6.is_some_and(|(_, exp)| exp <= now) {
                 slot.v6 = None;
             }
-            slot.v4.is_some() || slot.v6.is_some()
+            slot.prune_extra(now);
+            !slot.is_empty()
         });
         self.relay_tokens.retain(|_, (_, exp)| *exp > now);
         self.revoked_certs.retain(|_, exp| *exp > now);
@@ -336,21 +387,23 @@ impl EphemeralStore for MemoryEphemeralStore {
         ttl: Duration,
     ) -> Result<(), EphemeralError> {
         let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
-        let Some(expires_at) = Self::compute_expiry(ttl)? else {
+        let now = Instant::now();
+        let Some(expires_at) = Self::compute_expiry_from(now, ttl)? else {
             let mut should_remove = false;
             if let Some(mut slot) = self.public_udp.get_mut(device_id) {
                 if addr.is_ipv4() {
                     slot.v4 = None;
+                    slot.extra_v4.clear();
                     slot.latest_is_v4 = false;
                 } else {
                     slot.v6 = None;
                     slot.latest_is_v4 = true;
                 }
-                should_remove = slot.v4.is_none() && slot.v6.is_none();
+                should_remove = slot.is_empty();
             }
             if should_remove {
                 self.public_udp
-                    .remove_if(device_id, |_, slot| slot.v4.is_none() && slot.v6.is_none());
+                    .remove_if(device_id, |_, slot| slot.is_empty());
             }
             return Ok(());
         };
@@ -358,6 +411,18 @@ impl EphemeralStore for MemoryEphemeralStore {
             .entry(device_id.to_string())
             .and_modify(|slot| {
                 if addr.is_ipv4() {
+                    slot.prune_extra(now);
+                    slot.extra_v4.retain(|(a, _)| a.ip() != addr.ip());
+                    if let Some((old_v4, old_exp)) = slot.v4 {
+                        if old_exp > now && old_v4.ip() != addr.ip() {
+                            let capped_rem = old_exp
+                                .saturating_duration_since(now)
+                                .min(DRIFT_OLD_PRIMARY_TTL_CAP);
+                            if let Some(demoted_exp) = now.checked_add(capped_rem) {
+                                slot.upsert_extra_v4(old_v4, demoted_exp, now);
+                            }
+                        }
+                    }
                     slot.v4 = Some((addr, expires_at));
                     slot.latest_is_v4 = true;
                 } else {
@@ -370,12 +435,14 @@ impl EphemeralStore for MemoryEphemeralStore {
                     PublicUdpSlot {
                         v4: Some((addr, expires_at)),
                         v6: None,
+                        extra_v4: Vec::new(),
                         latest_is_v4: true,
                     }
                 } else {
                     PublicUdpSlot {
                         v4: None,
                         v6: Some((addr, expires_at)),
+                        extra_v4: Vec::new(),
                         latest_is_v4: false,
                     }
                 }
@@ -383,11 +450,70 @@ impl EphemeralStore for MemoryEphemeralStore {
         Ok(())
     }
 
+    async fn add_extra_public_udp(
+        &self,
+        device_id: &str,
+        addr: SocketAddr,
+        ttl: Duration,
+    ) -> Result<(), EphemeralError> {
+        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        if !addr.is_ipv4() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let Some(expires_at) = Self::compute_expiry_from(now, ttl)? else {
+            let mut should_remove = false;
+            if let Some(mut slot) = self.public_udp.get_mut(device_id) {
+                slot.prune_extra(now);
+                slot.extra_v4.retain(|(a, _)| a.ip() != addr.ip());
+                should_remove = slot.is_all_expired(now);
+            }
+            if should_remove {
+                self.public_udp
+                    .remove_if(device_id, |_, slot| slot.is_all_expired(now));
+            }
+            return Ok(());
+        };
+        self.public_udp
+            .entry(device_id.to_string())
+            .and_modify(|slot| {
+                slot.prune_extra(now);
+                if slot
+                    .v4
+                    .is_some_and(|(v4, exp)| exp > now && v4.ip() == addr.ip())
+                {
+                    return;
+                }
+                slot.upsert_extra_v4(addr, expires_at, now);
+            })
+            .or_insert_with(|| PublicUdpSlot {
+                v4: None,
+                v6: None,
+                extra_v4: vec![(addr, expires_at)],
+                latest_is_v4: false,
+            });
+        Ok(())
+    }
+
+    async fn clear_extra_public_udp(&self, device_id: &str) -> Result<(), EphemeralError> {
+        let now = Instant::now();
+        let mut should_remove = false;
+        if let Some(mut slot) = self.public_udp.get_mut(device_id) {
+            slot.extra_v4.clear();
+            should_remove = slot.is_all_expired(now);
+        }
+        if should_remove {
+            self.public_udp
+                .remove_if(device_id, |_, slot| slot.is_all_expired(now));
+        }
+        Ok(())
+    }
+
     async fn get_public_udp(&self, device_id: &str) -> Result<Option<SocketAddr>, EphemeralError> {
         let now = Instant::now();
         let (result, all_expired) = match self.public_udp.get(device_id) {
             Some(entry) => {
-                let slot = *entry.value();
+                let slot = entry.value();
                 let live_v4 = slot.v4.filter(|(_, exp)| *exp > now).map(|(a, _)| a);
                 let live_v6 = slot.v6.filter(|(_, exp)| *exp > now).map(|(a, _)| a);
                 let picked = if slot.latest_is_v4 {
@@ -395,7 +521,7 @@ impl EphemeralStore for MemoryEphemeralStore {
                 } else {
                     live_v6.or(live_v4)
                 };
-                (picked, live_v4.is_none() && live_v6.is_none())
+                (picked, slot.is_all_expired(now))
             }
             None => (None, false),
         };
@@ -410,20 +536,34 @@ impl EphemeralStore for MemoryEphemeralStore {
         let now = Instant::now();
         let (addrs, all_expired) = match self.public_udp.get(device_id) {
             Some(entry) => {
-                let slot = *entry.value();
-                let mut out = Vec::with_capacity(2);
+                let slot = entry.value();
+                let mut out = Vec::with_capacity(2 + slot.extra_v4.len());
                 if let Some((v6, exp)) = slot.v6 {
                     if exp > now {
                         out.push(v6);
                     }
                 }
-                if let Some((v4, exp)) = slot.v4 {
-                    if exp > now && !out.contains(&v4) {
-                        out.push(v4);
+                let primary_v4_ip = if let Some((v4, exp)) = slot.v4 {
+                    if exp > now {
+                        if !out.contains(&v4) {
+                            out.push(v4);
+                        }
+                        Some(v4.ip())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                for &(extra, exp) in &slot.extra_v4 {
+                    if exp > now
+                        && primary_v4_ip != Some(extra.ip())
+                        && !out.iter().any(|existing| existing.ip() == extra.ip())
+                    {
+                        out.push(extra);
                     }
                 }
-                let empty = out.is_empty();
-                (out, empty)
+                (out, slot.is_all_expired(now))
             }
             None => (Vec::new(), false),
         };
@@ -619,6 +759,14 @@ impl RedisEphemeralStore {
             .as_millis();
         i64::try_from(ms).unwrap_or(i64::MAX)
     }
+
+    fn now_unix_ms_u64() -> u64 {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        u64::try_from(ms).unwrap_or(u64::MAX)
+    }
 }
 
 #[async_trait]
@@ -698,109 +846,28 @@ impl EphemeralStore for RedisEphemeralStore {
         addr: SocketAddr,
         ttl: Duration,
     ) -> Result<(), EphemeralError> {
-        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
-        let mut conn = self.conn.clone();
-        let key = format!("{REDIS_UDP_PREFIX}{device_id}");
-        let family_key = if addr.is_ipv4() {
-            format!("{REDIS_UDP4_PREFIX}{device_id}")
-        } else {
-            format!("{REDIS_UDP6_PREFIX}{device_id}")
-        };
-        let Some(ttl_ms) = Self::ttl_millis(ttl)? else {
-            const DELETE_UDP_FAMILY_SCRIPT: &str = r#"
-                redis.call('DEL', KEYS[2])
-                local cur = redis.call('GET', KEYS[1])
-                if cur then
-                    local cur_is_v6 = (string.sub(cur, 1, 1) == '[') and (string.find(string.lower(cur), '^%[::ffff:') == nil)
-                    local del_is_v6 = (ARGV[1] == 'v6')
-                    if cur_is_v6 == del_is_v6 then
-                        redis.call('DEL', KEYS[1])
-                    end
-                end
-                return 1
-            "#;
-            let family_tag = if addr.is_ipv4() { "v4" } else { "v6" };
-            let _: i32 = redis::Script::new(DELETE_UDP_FAMILY_SCRIPT)
-                .key(&key)
-                .key(&family_key)
-                .arg(family_tag)
-                .invoke_async(&mut conn)
-                .await?;
-            return Ok(());
-        };
-        let addr_str = addr.to_string();
-        let mut pipe = redis::pipe();
-        pipe.atomic()
-            .cmd("SET")
-            .arg(&key)
-            .arg(&addr_str)
-            .arg("PX")
-            .arg(ttl_ms)
-            .ignore()
-            .cmd("SET")
-            .arg(&family_key)
-            .arg(&addr_str)
-            .arg("PX")
-            .arg(ttl_ms)
-            .ignore();
-        let _: () = pipe.query_async(&mut conn).await?;
-        Ok(())
+        self.set_public_udp_impl(device_id, addr, ttl).await
+    }
+
+    async fn add_extra_public_udp(
+        &self,
+        device_id: &str,
+        addr: SocketAddr,
+        ttl: Duration,
+    ) -> Result<(), EphemeralError> {
+        self.add_extra_public_udp_impl(device_id, addr, ttl).await
+    }
+
+    async fn clear_extra_public_udp(&self, device_id: &str) -> Result<(), EphemeralError> {
+        self.clear_extra_public_udp_impl(device_id).await
     }
 
     async fn get_public_udp(&self, device_id: &str) -> Result<Option<SocketAddr>, EphemeralError> {
-        let mut conn = self.conn.clone();
-        let key_compat = format!("{REDIS_UDP_PREFIX}{device_id}");
-        let key4 = format!("{REDIS_UDP4_PREFIX}{device_id}");
-        let key6 = format!("{REDIS_UDP6_PREFIX}{device_id}");
-        let vals: Vec<Option<String>> = redis::cmd("MGET")
-            .arg(&key_compat)
-            .arg(&key4)
-            .arg(&key6)
-            .query_async(&mut conn)
-            .await?;
-        if let Some(raw) = vals.into_iter().flatten().next() {
-            let addr = raw
-                .parse::<SocketAddr>()
-                .map_err(|_| EphemeralError::InvalidAddress(raw))?;
-            return Ok(Some(SocketAddr::new(addr.ip().to_canonical(), addr.port())));
-        }
-        Ok(None)
+        self.get_public_udp_impl(device_id).await
     }
 
     async fn get_public_udp_all(&self, device_id: &str) -> Result<Vec<SocketAddr>, EphemeralError> {
-        let mut conn = self.conn.clone();
-        let key6 = format!("{REDIS_UDP6_PREFIX}{device_id}");
-        let key4 = format!("{REDIS_UDP4_PREFIX}{device_id}");
-        let key_compat = format!("{REDIS_UDP_PREFIX}{device_id}");
-        let vals: Vec<Option<String>> = redis::cmd("MGET")
-            .arg(&key6)
-            .arg(&key4)
-            .arg(&key_compat)
-            .query_async(&mut conn)
-            .await?;
-        let mut v6_opt: Option<SocketAddr> = None;
-        let mut v4_opt: Option<SocketAddr> = None;
-        for raw in vals.into_iter().flatten() {
-            let parsed = raw
-                .parse::<SocketAddr>()
-                .map_err(|_| EphemeralError::InvalidAddress(raw))?;
-            let canon = SocketAddr::new(parsed.ip().to_canonical(), parsed.port());
-            if canon.is_ipv6() {
-                if v6_opt.is_none() {
-                    v6_opt = Some(canon);
-                }
-            } else if v4_opt.is_none() {
-                v4_opt = Some(canon);
-            }
-        }
-        let mut addrs = Vec::with_capacity(2);
-        if let Some(v6) = v6_opt {
-            addrs.push(v6);
-        }
-        if let Some(v4) = v4_opt {
-            addrs.push(v4);
-        }
-        Ok(addrs)
+        self.get_public_udp_all_impl(device_id).await
     }
 
     async fn put_relay_token(

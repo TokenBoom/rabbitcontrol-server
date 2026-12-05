@@ -43,6 +43,7 @@ pub struct SignalHub {
     pub(super) recent_connect_sessions: DashMap<String, RecentConnectSession>,
     pub(super) recent_peer_disconnects: DashMap<String, Instant>,
     pub(super) pending_tcp_punches: std::sync::Mutex<PendingTcpPunchStore>,
+    pub(super) udp_alt_reply_socket: std::sync::RwLock<Option<Arc<tokio::net::UdpSocket>>>,
     pub(super) conn_semaphore: Arc<Semaphore>,
     pub(super) shutdown: SignalShutdown,
     pub(super) in_flight_tasks: AtomicUsize,
@@ -78,6 +79,7 @@ impl SignalHub {
             recent_connect_sessions: DashMap::new(),
             recent_peer_disconnects: DashMap::new(),
             pending_tcp_punches: std::sync::Mutex::new(PendingTcpPunchStore::new()),
+            udp_alt_reply_socket: std::sync::RwLock::new(None),
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
             shutdown: SignalShutdown::new(),
             in_flight_tasks: AtomicUsize::new(0),
@@ -114,6 +116,7 @@ impl SignalHub {
             recent_connect_sessions: DashMap::new(),
             recent_peer_disconnects: DashMap::new(),
             pending_tcp_punches: std::sync::Mutex::new(PendingTcpPunchStore::new()),
+            udp_alt_reply_socket: std::sync::RwLock::new(None),
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
             shutdown: SignalShutdown::new(),
             in_flight_tasks: AtomicUsize::new(0),
@@ -185,6 +188,16 @@ impl SignalHub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    /// Return a cloned `Arc<UdpSocket>` handle for the currently registered secondary UDP probe
+    /// reply socket without holding the lock across `.await`.
+    pub(super) fn udp_alt_reply_socket_snapshot(&self) -> Option<Arc<tokio::net::UdpSocket>> {
+        self.udp_alt_reply_socket
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(Arc::clone)
     }
 
     pub(super) fn purge_pending_tcp_punches_for_peer(&self, device_id: &str) {
@@ -644,6 +657,7 @@ impl SignalHub {
                             nat.nat_type.as_deref(),
                             nat.nat_port_delta,
                             nat.nat_port_range,
+                            nat.nat_filtering.as_deref(),
                         );
                     }
                 }

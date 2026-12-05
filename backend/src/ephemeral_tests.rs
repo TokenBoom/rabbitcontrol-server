@@ -340,3 +340,256 @@ async fn memory_set_public_udp_canonicalizes_mapped_v4_and_zero_ttl_preserves_ot
         vec![v6]
     );
 }
+
+#[tokio::test]
+async fn memory_multi_egress_extra_v4_cap_dedup_drift_and_cleanup() {
+    let store = MemoryEphemeralStore::new();
+    let id = "333444555";
+    let v6: SocketAddr = "[2001:db8::99]:50006".parse().unwrap();
+    let p1: SocketAddr = "198.51.100.1:40001".parse().unwrap();
+    let p1_alt_port: SocketAddr = "198.51.100.1:49999".parse().unwrap();
+    let e1: SocketAddr = "198.51.100.2:40002".parse().unwrap();
+    let e1_updated: SocketAddr = "198.51.100.2:41002".parse().unwrap();
+    let e2_mapped: SocketAddr = "[::ffff:198.51.100.3]:40003".parse().unwrap();
+    let e2: SocketAddr = "198.51.100.3:40003".parse().unwrap();
+    let e3: SocketAddr = "198.51.100.4:40004".parse().unwrap();
+    let e4: SocketAddr = "198.51.100.5:40005".parse().unwrap();
+
+    store
+        .set_public_udp(id, v6, Duration::from_secs(120))
+        .await
+        .unwrap();
+    store
+        .set_public_udp(id, p1, Duration::from_secs(120))
+        .await
+        .unwrap();
+
+    // Non-IPv4 and same-IP-as-primary must be ignored by add_extra_public_udp.
+    store
+        .add_extra_public_udp(id, v6, Duration::from_secs(60))
+        .await
+        .unwrap();
+    store
+        .add_extra_public_udp(id, p1_alt_port, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(store.get_public_udp_all(id).await.unwrap(), vec![v6, p1]);
+
+    // Insert 3 extra IPv4 egresses (including mapped IPv4 canonicalization & same-IP refresh).
+    store
+        .add_extra_public_udp(id, e1, Duration::from_secs(10))
+        .await
+        .unwrap();
+    store
+        .add_extra_public_udp(id, e1_updated, Duration::from_secs(20))
+        .await
+        .unwrap();
+    store
+        .add_extra_public_udp(id, e2_mapped, Duration::from_secs(5))
+        .await
+        .unwrap();
+    store
+        .add_extra_public_udp(id, e3, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(store.get_public_udp(id).await.unwrap(), Some(p1));
+    assert_eq!(
+        store.get_public_udp_all(id).await.unwrap(),
+        vec![v6, p1, e1_updated, e2, e3]
+    );
+
+    // 4th distinct extra IPv4 must evict earliest-expiring item (e2 with 5s TTL).
+    store
+        .add_extra_public_udp(id, e4, Duration::from_secs(40))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_public_udp_all(id).await.unwrap(),
+        vec![v6, p1, e1_updated, e3, e4]
+    );
+
+    // Zero-TTL on a single extra IP removes only that IP.
+    store
+        .add_extra_public_udp(id, e3, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_public_udp_all(id).await.unwrap(),
+        vec![v6, p1, e1_updated, e4]
+    );
+
+    // Primary IPv4 drift to e1's IP promotes e1 as primary and demotes old primary p1 into extra_v4
+    // with TTL capped at DRIFT_OLD_PRIMARY_TTL_CAP (60s), without duplicating e1.
+    let e1_primary: SocketAddr = "198.51.100.2:42002".parse().unwrap();
+    let before_drift = Instant::now();
+    store
+        .set_public_udp(id, e1_primary, Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert_eq!(store.get_public_udp(id).await.unwrap(), Some(e1_primary));
+    assert_eq!(
+        store.get_public_udp_all(id).await.unwrap(),
+        vec![v6, e1_primary, e4, p1]
+    );
+    {
+        let slot = store.public_udp.get(id).unwrap();
+        let (_, p1_exp) = slot
+            .extra_v4
+            .iter()
+            .copied()
+            .find(|(a, _)| *a == p1)
+            .expect("demoted old primary must be in extra_v4");
+        assert!(
+            p1_exp <= before_drift + DRIFT_OLD_PRIMARY_TTL_CAP + Duration::from_secs(1),
+            "demoted primary TTL must be capped at 60s"
+        );
+    }
+
+    // Zero-TTL delete on primary IPv4 must synchronously clear extra_v4 while keeping v6.
+    store
+        .set_public_udp(id, e1_primary, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(store.get_public_udp(id).await.unwrap(), Some(v6));
+    assert_eq!(store.get_public_udp_all(id).await.unwrap(), vec![v6]);
+}
+
+#[tokio::test]
+async fn memory_extra_v4_only_slot_expiry_and_clear_lifecycle() {
+    let store = MemoryEphemeralStore::new();
+    let id = "444555666";
+    let e_short: SocketAddr = "203.0.113.11:51001".parse().unwrap();
+    let e_long: SocketAddr = "203.0.113.12:51002".parse().unwrap();
+
+    store
+        .add_extra_public_udp(id, e_short, Duration::from_millis(45))
+        .await
+        .unwrap();
+    store
+        .add_extra_public_udp(id, e_long, Duration::from_secs(30))
+        .await
+        .unwrap();
+
+    // get_public_udp only returns primary v4/v6 (None here) and must NOT wipe live extra_v4.
+    assert_eq!(store.get_public_udp(id).await.unwrap(), None);
+    assert_eq!(
+        store.get_public_udp_all(id).await.unwrap(),
+        vec![e_short, e_long]
+    );
+
+    // Wait for e_short to expire; cleanup_expired removes e_short but retains e_long.
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    store.cleanup_expired();
+    assert_eq!(store.get_public_udp_all(id).await.unwrap(), vec![e_long]);
+
+    // clear_extra_public_udp removes remaining extra_v4 and drops the empty slot.
+    store.clear_extra_public_udp(id).await.unwrap();
+    assert!(store.get_public_udp_all(id).await.unwrap().is_empty());
+    assert!(!store.public_udp.contains_key(id));
+}
+
+#[test]
+fn redis_extra_v4_mget_parsing_dedups_filters_expired_and_tolerates_corruption() {
+    let now_ms = 1_733_400_000_000u64;
+    let v6 = "[2001:db8::42]:50006";
+    let v4 = "198.51.100.10:50004";
+
+    // 1. Valid payload: filters expired, deduplicates primary IP & repeated extra IP, caps at 3.
+    let extra_json = serde_json::json!([
+        ["198.51.100.10:59999", now_ms + 60_000],
+        ["198.51.100.20:51001", now_ms - 1],
+        ["198.51.100.21:51002", now_ms + 30_000],
+        ["198.51.100.21:51099", now_ms + 40_000],
+        ["[::ffff:198.51.100.22]:51003", (now_ms + 50_000) as f64],
+        ["198.51.100.23:51004", now_ms + 60_000],
+        ["198.51.100.24:51005", now_ms + 70_000]
+    ])
+    .to_string();
+
+    let merged = redis_udp::merge_redis_public_udp_mget(
+        "111222333",
+        vec![
+            Some(v6.to_string()),
+            Some(v4.to_string()),
+            Some(v4.to_string()),
+            Some(extra_json),
+        ],
+        now_ms,
+    )
+    .unwrap();
+    assert_eq!(
+        merged,
+        vec![
+            v6.parse::<SocketAddr>().unwrap(),
+            v4.parse::<SocketAddr>().unwrap(),
+            "198.51.100.21:51002".parse().unwrap(),
+            "198.51.100.22:51003".parse().unwrap(),
+            "198.51.100.23:51004".parse().unwrap(),
+        ]
+    );
+
+    // 2. Corrupted JSON in key4_extra must NEVER fail primary v6/v4 read.
+    let corrupted = redis_udp::merge_redis_public_udp_mget(
+        "111222333",
+        vec![
+            Some(v6.to_string()),
+            Some(v4.to_string()),
+            None,
+            Some("{corrupted-json".to_string()),
+        ],
+        now_ms,
+    )
+    .unwrap();
+    assert_eq!(
+        corrupted,
+        vec![
+            v6.parse::<SocketAddr>().unwrap(),
+            v4.parse::<SocketAddr>().unwrap(),
+        ]
+    );
+
+    // 3. Individual malformed/non-IPv4/unparseable entries are skipped without failing valid siblings.
+    let partial_bad = serde_json::json!([
+        "not-a-pair",
+        ["not-a-socket-addr", now_ms + 30_000],
+        ["[2001:db8::77]:50000", now_ms + 30_000],
+        [12345, now_ms + 30_000],
+        ["203.0.113.88:52000", "bad-exp"],
+        ["203.0.113.89:52001", now_ms + 30_000]
+    ])
+    .to_string();
+    let recovered = redis_udp::merge_redis_public_udp_mget(
+        "111222333",
+        vec![None, Some(v4.to_string()), None, Some(partial_bad)],
+        now_ms,
+    )
+    .unwrap();
+    assert_eq!(
+        recovered,
+        vec![
+            v4.parse::<SocketAddr>().unwrap(),
+            "203.0.113.89:52001".parse().unwrap(),
+        ]
+    );
+
+    // 4. Explicit scientific-notation JSON timestamp literal (Lua cjson edge case) parses cleanly.
+    let sci_literal = r#"[["203.0.113.77:53000", 1.73340005e+12]]"#;
+    let sci_merged = redis_udp::merge_redis_public_udp_mget(
+        "111222333",
+        vec![
+            None,
+            Some(v4.to_string()),
+            None,
+            Some(sci_literal.to_string()),
+        ],
+        now_ms,
+    )
+    .unwrap();
+    assert_eq!(
+        sci_merged,
+        vec![
+            v4.parse::<SocketAddr>().unwrap(),
+            "203.0.113.77:53000".parse().unwrap(),
+        ]
+    );
+}

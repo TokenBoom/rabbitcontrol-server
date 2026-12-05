@@ -18,7 +18,8 @@ use crate::store::{
 
 use super::codec_tcp::{read_signal_frame, write_frame_with_timeout};
 use super::codec_udp::{
-    canonical_ip, normalize_nat_port_delta, normalize_nat_port_range, normalize_nat_type,
+    canonical_ip, normalize_nat_filtering, normalize_nat_port_delta, normalize_nat_port_range,
+    normalize_nat_type,
 };
 use super::hub::SignalHub;
 use super::state::{ActivePeer, OwnedDeviceStatus, PeerCancel};
@@ -41,6 +42,7 @@ pub(super) struct ParsedRegister {
     pub(super) nat_type_opt: Option<String>,
     pub(super) nat_port_delta_opt: Option<i16>,
     pub(super) nat_port_range_opt: Option<[u16; 2]>,
+    pub(super) nat_filtering_opt: Option<String>,
     pub(super) rcp2_v2: bool,
     pub(super) tcp_punch: bool,
 }
@@ -60,6 +62,7 @@ pub(super) struct ActivationInput {
     pub(super) nat_type_opt: Option<String>,
     pub(super) nat_port_delta_opt: Option<i16>,
     pub(super) nat_port_range_opt: Option<[u16; 2]>,
+    pub(super) nat_filtering_opt: Option<String>,
     pub(super) rcp2_v2: bool,
     pub(super) tcp_punch: bool,
 }
@@ -235,6 +238,7 @@ impl SignalHub {
             nat_type,
             nat_port_delta,
             nat_port_range,
+            nat_filtering,
             rcp2_v2,
             tcp_punch,
         } = first_frame
@@ -311,6 +315,7 @@ impl SignalHub {
             nat_type_opt: normalize_nat_type(nat_type.as_deref()),
             nat_port_delta_opt: normalize_nat_port_delta(nat_port_delta),
             nat_port_range_opt: normalize_nat_port_range(nat_port_range),
+            nat_filtering_opt: normalize_nat_filtering(nat_filtering.as_deref()),
             rcp2_v2,
             tcp_punch,
         })
@@ -628,6 +633,7 @@ impl SignalHub {
                 nat_type: input.nat_type_opt,
                 nat_port_delta: input.nat_port_delta_opt,
                 nat_port_range: input.nat_port_range_opt,
+                nat_filtering: input.nat_filtering_opt,
                 smoothed_rtt_ms: None,
                 rcp2_v2: input.rcp2_v2,
                 tcp_punch: input.tcp_punch,
@@ -649,12 +655,26 @@ impl SignalHub {
         // Defense-in-depth: a newly activated connection must never inherit stale pending TCP punch entries.
         self.purge_pending_tcp_punches_for_peer(&device_id);
 
-        if let Err(err) = self
-            .ephemeral
-            .set_online(&device_id, self.config.online_ttl)
-            .await
-        {
+        const REGISTER_CLEAR_EXTRA_UDP_TIMEOUT: Duration = Duration::from_millis(200);
+        let (online_res, clear_extra_res) = tokio::join!(
+            self.ephemeral
+                .set_online(&device_id, self.config.online_ttl),
+            tokio::time::timeout(
+                REGISTER_CLEAR_EXTRA_UDP_TIMEOUT,
+                self.ephemeral.clear_extra_public_udp(&device_id),
+            ),
+        );
+        if let Err(err) = online_res {
             warn!(%device_id, error = %err, "failed to set device online in ephemeral store");
+        }
+        match clear_extra_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(%device_id, error = %err, "failed to clear stale extra public UDP endpoints on register");
+            }
+            Err(_) => {
+                warn!(%device_id, "timed out clearing stale extra public UDP endpoints on register");
+            }
         }
 
         // Enqueue `registered` response while still serialized before spawning writer.

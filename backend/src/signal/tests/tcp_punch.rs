@@ -67,6 +67,7 @@ async fn register_peer_with_opts(
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rcp2_v2: true,
             tcp_punch,
         },
@@ -286,6 +287,7 @@ async fn tcp_probe_happy_path_preserves_peer_and_no_kick() {
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rtt_ms: None,
         },
     )
@@ -399,6 +401,7 @@ async fn tcp_probe_rejects_bad_token_unknown_peer_invalid_fields_and_unexpected_
                 nat_type: None,
                 nat_port_delta: None,
                 nat_port_range: None,
+                nat_filtering: None,
                 rtt_ms: None,
             },
         )
@@ -421,6 +424,7 @@ async fn tcp_probe_rejects_bad_token_unknown_peer_invalid_fields_and_unexpected_
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rtt_ms: None,
         },
     )
@@ -566,6 +570,7 @@ async fn tcp_probe_works_over_tls_listener() {
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rcp2_v2: true,
             tcp_punch: true,
         },
@@ -617,6 +622,7 @@ async fn tcp_probe_works_over_tls_listener() {
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rtt_ms: None,
         },
     )
@@ -656,6 +662,7 @@ async fn tcp_punch_happy_path_multi_addr_canonicalization_and_rtt_alignment() {
                 nat_type: None,
                 nat_port_delta: None,
                 nat_port_range: None,
+                nat_filtering: None,
                 rtt_ms: Some(rtt),
             },
         )

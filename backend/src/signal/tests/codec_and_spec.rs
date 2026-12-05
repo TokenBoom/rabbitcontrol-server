@@ -61,6 +61,7 @@ fn tcp_framing_encode_decode_and_bounds() {
         nat_type: None,
         nat_port_delta: None,
         nat_port_range: None,
+        nat_filtering: None,
         rtt_ms: None,
     };
     let frame = encode_signal_frame(&msg).expect("encode frame");
@@ -311,6 +312,7 @@ fn legacy_json_without_p1_udp_fields_remains_compatible() {
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rcp2_v2: false,
             ..
         }
@@ -335,6 +337,7 @@ fn legacy_json_without_p1_udp_fields_remains_compatible() {
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rtt_ms: None,
             ..
         }
@@ -348,6 +351,7 @@ fn legacy_json_without_p1_udp_fields_remains_compatible() {
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             ..
         }
     ));
@@ -488,6 +492,7 @@ fn legacy_json_without_p2_nat_or_punch_sync_fields_remains_compatible() {
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rcp2_v2: false,
             ..
         }
@@ -514,6 +519,7 @@ fn legacy_json_without_p2_nat_or_punch_sync_fields_remains_compatible() {
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             rtt_ms: None,
             ..
         }
@@ -526,6 +532,7 @@ fn legacy_json_without_p2_nat_or_punch_sync_fields_remains_compatible() {
             nat_type: None,
             nat_port_delta: None,
             nat_port_range: None,
+            nat_filtering: None,
             ..
         }
     ));

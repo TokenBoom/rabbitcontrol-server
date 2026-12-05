@@ -20,9 +20,9 @@ pub use codec_tcp::{
 };
 pub use codec_udp::{
     canonical_ip, canonical_socket_addr, compute_punch_start_after_ms, constant_time_eq_bytes,
-    normalize_nat_port_delta, normalize_nat_port_range, normalize_nat_type,
-    select_legacy_public_udp_pair, update_smoothed_rtt_ms, DecodedUdpProbe, UdpProbeRequest,
-    UdpProbeRequestV2, UdpProbeResponse,
+    normalize_nat_filtering, normalize_nat_port_delta, normalize_nat_port_range,
+    normalize_nat_type, select_legacy_public_udp_pair, update_smoothed_rtt_ms, DecodedUdpProbe,
+    UdpProbeRequest, UdpProbeRequestV2, UdpProbeRequestV3, UdpProbeResponse,
 };
 pub use hub::SignalHub;
 pub use types::{
@@ -37,7 +37,9 @@ pub use types::{
     MAX_OS_LEN, MAX_PUBLIC_TCP_ADDRS, MAX_PUBLIC_TCP_ADDR_LEN, MAX_SESSION_ID_LEN,
     MAX_SIGNAL_FRAME_LEN, NAT_PORT_DELTA_MAX, NAT_PORT_DELTA_MIN, PEER_RTT_MAX_MS,
     PUNCH_SECRET_LEN, PUNCH_START_AFTER_MAX_MS, UDP_ANSWER_MAGIC, UDP_PROBE_LEN, UDP_PROBE_MAGIC,
-    UDP_PROBE_TOKEN_LEN, UDP_PROBE_V2_LEN, UDP_PROTO_VERSION, UDP_PROTO_VERSION_V2,
+    UDP_PROBE_TOKEN_LEN, UDP_PROBE_V2_LEN, UDP_PROBE_V3_ALLOWED_FLAGS_MASK,
+    UDP_PROBE_V3_FLAG_NO_PERSIST, UDP_PROBE_V3_FLAG_REPLY_ALT_IP, UDP_PROBE_V3_FLAG_REPLY_ALT_PORT,
+    UDP_PROBE_V3_LEN, UDP_PROTO_VERSION, UDP_PROTO_VERSION_V2, UDP_PROTO_VERSION_V3,
     WOL_MAGIC_PACKET_LEN, WOL_METHOD_ALREADY_ONLINE, WOL_METHOD_LAN_PEER, WOL_METHOD_NONE,
     WOL_METHOD_SERVER, WOL_UDP_PORT,
 };

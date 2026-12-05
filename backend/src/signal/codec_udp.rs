@@ -3,7 +3,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use super::types::{
     SignalError, NAT_PORT_DELTA_MAX, NAT_PORT_DELTA_MIN, PEER_RTT_MAX_MS, PUNCH_START_AFTER_MAX_MS,
     UDP_ANSWER_MAGIC, UDP_PROBE_LEN, UDP_PROBE_MAGIC, UDP_PROBE_TOKEN_LEN, UDP_PROBE_V2_LEN,
-    UDP_PROTO_VERSION, UDP_PROTO_VERSION_V2,
+    UDP_PROBE_V3_ALLOWED_FLAGS_MASK, UDP_PROBE_V3_FLAG_REPLY_ALT_IP,
+    UDP_PROBE_V3_FLAG_REPLY_ALT_PORT, UDP_PROBE_V3_LEN, UDP_PROTO_VERSION, UDP_PROTO_VERSION_V2,
+    UDP_PROTO_VERSION_V3,
 };
 
 /// Canonicalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to native `IpAddr::V4`.
@@ -68,6 +70,19 @@ pub fn normalize_nat_port_range(raw: Option<[u16; 2]>) -> Option<[u16; 2]> {
         return None;
     }
     Some([min_port, max_port])
+}
+
+/// Normalize client-reported NAT filtering behavior to the canonical lowercase whitelist.
+/// Unknown or malformed values are safely ignored (`None`) to maintain backward compatibility.
+pub fn normalize_nat_filtering(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "unknown" => Some("unknown".to_string()),
+        "endpoint_independent" => Some("endpoint_independent".to_string()),
+        "port_independent" => Some("port_independent".to_string()),
+        "address_port_dependent" => Some("address_port_dependent".to_string()),
+        _ => None,
+    }
 }
 
 /// Update EWMA smoothed RTT estimate in milliseconds (`(3 * prev + sample + 2) / 4`),
@@ -242,11 +257,92 @@ impl UdpProbeRequestV2 {
     }
 }
 
+fn validate_v3_flags(flags: u8) -> Result<(), SignalError> {
+    if (flags & !UDP_PROBE_V3_ALLOWED_FLAGS_MASK) != 0 {
+        return Err(SignalError::InvalidUdpPacket(
+            "unknown reserved RCSP v3 flags",
+        ));
+    }
+    let conflicting_alt = UDP_PROBE_V3_FLAG_REPLY_ALT_PORT | UDP_PROBE_V3_FLAG_REPLY_ALT_IP;
+    if (flags & conflicting_alt) == conflicting_alt {
+        return Err(SignalError::InvalidUdpPacket(
+            "conflicting RCSP v3 reply alt flags",
+        ));
+    }
+    Ok(())
+}
+
+/// Wire layout (39 bytes fixed):
+/// `[b"RCSP" (4B)][ver=3 (1B)][device_id: 9B ASCII][nonce: 8B][token: 16B raw][flags: 1B]`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpProbeRequestV3 {
+    pub device_id: String,
+    pub nonce: [u8; 8],
+    pub token: [u8; UDP_PROBE_TOKEN_LEN],
+    pub flags: u8,
+}
+
+impl UdpProbeRequestV3 {
+    pub fn encode(&self) -> Result<[u8; UDP_PROBE_V3_LEN], SignalError> {
+        let id_bytes = self.device_id.as_bytes();
+        if id_bytes.len() != 9 || !id_bytes.iter().all(u8::is_ascii_digit) {
+            return Err(SignalError::InvalidUdpPacket(
+                "device_id must be exactly 9 ASCII digits",
+            ));
+        }
+        validate_v3_flags(self.flags)?;
+        let mut out = [0u8; UDP_PROBE_V3_LEN];
+        out[0..4].copy_from_slice(UDP_PROBE_MAGIC);
+        out[4] = UDP_PROTO_VERSION_V3;
+        out[5..14].copy_from_slice(id_bytes);
+        out[14..22].copy_from_slice(&self.nonce);
+        out[22..38].copy_from_slice(&self.token);
+        out[38] = self.flags;
+        Ok(out)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, SignalError> {
+        if buf.len() != UDP_PROBE_V3_LEN {
+            return Err(SignalError::InvalidUdpPacket(
+                "RCSP v3 packet must be exactly 39 bytes",
+            ));
+        }
+        if &buf[0..4] != UDP_PROBE_MAGIC {
+            return Err(SignalError::InvalidUdpPacket("bad RCSP magic"));
+        }
+        if buf[4] != UDP_PROTO_VERSION_V3 {
+            return Err(SignalError::InvalidUdpPacket("unsupported RCSP version"));
+        }
+        let id_bytes = &buf[5..14];
+        if !id_bytes.iter().all(u8::is_ascii_digit) {
+            return Err(SignalError::InvalidUdpPacket(
+                "device_id must be 9 ASCII digits",
+            ));
+        }
+        let flags = buf[38];
+        validate_v3_flags(flags)?;
+        let device_id = std::str::from_utf8(id_bytes)
+            .map_err(|_| SignalError::InvalidUdpPacket("invalid UTF-8 device_id"))?
+            .to_string();
+        let mut nonce = [0u8; 8];
+        nonce.copy_from_slice(&buf[14..22]);
+        let mut token = [0u8; UDP_PROBE_TOKEN_LEN];
+        token.copy_from_slice(&buf[22..38]);
+        Ok(Self {
+            device_id,
+            nonce,
+            token,
+            flags,
+        })
+    }
+}
+
 /// Versioned RCSP request decoded by the UDP STUN-lite listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodedUdpProbe {
     V1(UdpProbeRequest),
     V2(UdpProbeRequestV2),
+    V3(UdpProbeRequestV3),
 }
 
 impl DecodedUdpProbe {
@@ -260,6 +356,7 @@ impl DecodedUdpProbe {
         match buf[4] {
             UDP_PROTO_VERSION => Ok(Self::V1(UdpProbeRequest::decode(buf)?)),
             UDP_PROTO_VERSION_V2 => Ok(Self::V2(UdpProbeRequestV2::decode(buf)?)),
+            UDP_PROTO_VERSION_V3 => Ok(Self::V3(UdpProbeRequestV3::decode(buf)?)),
             _ => Err(SignalError::InvalidUdpPacket("unsupported RCSP version")),
         }
     }
@@ -268,6 +365,7 @@ impl DecodedUdpProbe {
         match self {
             Self::V1(req) => &req.device_id,
             Self::V2(req) => &req.device_id,
+            Self::V3(req) => &req.device_id,
         }
     }
 
@@ -275,6 +373,7 @@ impl DecodedUdpProbe {
         match self {
             Self::V1(req) => req.nonce,
             Self::V2(req) => req.nonce,
+            Self::V3(req) => req.nonce,
         }
     }
 }

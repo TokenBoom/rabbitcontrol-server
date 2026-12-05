@@ -58,6 +58,26 @@ impl EphemeralStore for SlowEphemeralStore {
     ) -> Result<Option<SocketAddr>, crate::ephemeral::EphemeralError> {
         self.inner.get_public_udp(device_id).await
     }
+    async fn get_public_udp_all(
+        &self,
+        device_id: &str,
+    ) -> Result<Vec<SocketAddr>, crate::ephemeral::EphemeralError> {
+        self.inner.get_public_udp_all(device_id).await
+    }
+    async fn add_extra_public_udp(
+        &self,
+        device_id: &str,
+        addr: SocketAddr,
+        ttl: Duration,
+    ) -> Result<(), crate::ephemeral::EphemeralError> {
+        self.inner.add_extra_public_udp(device_id, addr, ttl).await
+    }
+    async fn clear_extra_public_udp(
+        &self,
+        device_id: &str,
+    ) -> Result<(), crate::ephemeral::EphemeralError> {
+        self.inner.clear_extra_public_udp(device_id).await
+    }
     async fn put_relay_token(
         &self,
         token: &str,

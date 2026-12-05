@@ -8,7 +8,9 @@ use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use super::codec_udp::{normalize_nat_port_delta, normalize_nat_port_range, normalize_nat_type};
+use super::codec_udp::{
+    normalize_nat_filtering, normalize_nat_port_delta, normalize_nat_port_range, normalize_nat_type,
+};
 use super::hub::SignalHub;
 use super::types::{ActiveControllerSummary, SignalMsg, UDP_PROBE_TOKEN_LEN};
 
@@ -240,6 +242,7 @@ pub(super) struct ActivePeer {
     pub(super) nat_type: Option<String>,
     pub(super) nat_port_delta: Option<i16>,
     pub(super) nat_port_range: Option<[u16; 2]>,
+    pub(super) nat_filtering: Option<String>,
     pub(super) smoothed_rtt_ms: Option<u32>,
     pub(super) rcp2_v2: bool,
     pub(super) tcp_punch: bool,
@@ -554,6 +557,7 @@ pub(super) struct PeerNatUpdate {
     pub(super) nat_type: Option<String>,
     pub(super) nat_port_delta: Option<i16>,
     pub(super) nat_port_range: Option<[u16; 2]>,
+    pub(super) nat_filtering: Option<String>,
 }
 
 pub(super) fn apply_peer_nat_update(
@@ -561,10 +565,12 @@ pub(super) fn apply_peer_nat_update(
     nat_type: Option<&str>,
     nat_port_delta: Option<i16>,
     nat_port_range: Option<[u16; 2]>,
+    nat_filtering: Option<&str>,
 ) {
     let norm_nat_type = normalize_nat_type(nat_type);
     let norm_nat_delta = normalize_nat_port_delta(nat_port_delta);
     let norm_nat_range = normalize_nat_port_range(nat_port_range);
+    let norm_nat_filtering = normalize_nat_filtering(nat_filtering);
     if let Some(nt) = norm_nat_type {
         peer.nat_type = Some(nt);
         peer.nat_port_delta = norm_nat_delta;
@@ -576,5 +582,8 @@ pub(super) fn apply_peer_nat_update(
         if let Some(range) = norm_nat_range {
             peer.nat_port_range = Some(range);
         }
+    }
+    if let Some(filtering) = norm_nat_filtering {
+        peer.nat_filtering = Some(filtering);
     }
 }

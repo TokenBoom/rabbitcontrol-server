@@ -21,8 +21,8 @@ This document defines the exact wire protocols, storage contracts, and HTTP REST
 | Service | Default Listen | Transport | Purpose |
 |---|---|---|---|
 | Native TCP Signaling | `[::]:21116` (dual-stack `IPV6_V6ONLY=false`; auto-falls back to `0.0.0.0:21116` if IPv6 unavailable) | TCP (`TCP_NODELAY=true`, mandatory TLS 1.3) | Framed JSON signaling (**NO WebSocket**): device/owner registration (`access_token`, `device_pubkey`), `UpdateAssistState`, `DeviceStatusChanged`, P2P punch coordination (`punch_coord` with dual-stack endpoints & NAT hints) & `OwnerGrantTicket` issuance, relay token allocation, device/user kick |
-| UDP STUN-lite Probe (Primary) | `[::]:21116` (follows `--signal` bound IP, dual-stack `IPV6_V6ONLY=false`) | UDP | Dual-stack public `IP:Port` discovery (`RCSP` v1/v2 → `RCSA`) and `EphemeralStore` NAT mapping publication; per-source rate limit (`/32` IPv4, `/64` IPv6, preserving `64:ff9b::/96` & `::ffff:0:0:0/96` `/128`) |
-| UDP STUN-lite Probe (Secondary) | `[::]:21119` (configurable via `--udp-probe-alt` / `RC_UDP_PROBE_ALT_ADDR`; defaults to `--signal` bound IP + port+3, `"disabled"`/`"none"` to disable) | UDP | Echo-only `RCSA` probe target for client-side Cone vs Symmetric NAT classification; shares per-IP rate limiter and **never** overwrites `EphemeralStore` |
+| UDP STUN-lite Probe (Primary) | `[::]:21116` (follows `--signal` bound IP, dual-stack `IPV6_V6ONLY=false`) | UDP | Dual-stack public `IP:Port` discovery (`RCSP` v1/v2/v3 → `RCSA`), pre-authenticated `RCSP v3` NAT filtering probe dispatch, and `EphemeralStore` NAT mapping publication; per-source rate limit (`/32` IPv4, `/64` IPv6, preserving `64:ff9b::/96` & `::ffff:0:0:0/96` `/128`) |
+| UDP STUN-lite Probe (Secondary) | `[::]:21119` (configurable via `--udp-probe-alt` / `RC_UDP_PROBE_ALT_ADDR`; defaults to `--signal` bound IP + port+3, `"disabled"`/`"none"` to disable) | UDP | Secondary `RCSA` probe target for Cone vs Symmetric NAT classification, authenticated multi-egress extra IPv4 candidate persistence (`RCSP` v2/v3, max 3 extra IPv4, never overwriting primary IPv4), and cross-port reply socket for `RCSP v3` `FLAG_REPLY_ALT_PORT`; shares per-IP rate limiter |
 | UDP STUN-lite Probe (Alt-IP, optional) | Unset by default (`--udp-probe-alt-ip` / `RC_UDP_PROBE_ALT_IP`, default `None`) | UDP | Optional self-hosted second public IP `RCSP`/`RCSA` probe endpoint advertised via `registered.udp_probe_alt_ip_addr` and REST endpoint/status snapshots (100% private STUN; third-party public STUN is forbidden) |
 | mTLS TCP Relay | `[::]:21117` (dual-stack `IPV6_V6ONLY=false`; auto-falls back to `0.0.0.0:21117`) | TCP (`TCP_NODELAY=true`, mandatory TLS 1.3 mTLS) | Mutual-TLS authenticated full-duplex relay with `RCR1` header & SAN (`urn:rabbitcontrol:user:{uid}:device:{did}`) binding + serial revocation check |
 | Axum 0.8 REST API / Admin Web | `[::]:21118` (dual-stack `IPV6_V6ONLY=false`; auto-falls back to `0.0.0.0:21118`) | HTTP/1.1 (TLS-capable via `rc-server`) | Health check, Root CA fetch, Auth/Refresh/ChangePassword/Logout, CSR device cert issue, My Devices bind/rename/unbind, plus Admin routes & Admin Web UI unless `--web-addr` / `RC_WEB_ADDR` is set |
@@ -88,6 +88,7 @@ Every message in both directions is length-prefixed:
   "nat_type": "cone",
   "nat_port_delta": 0,
   "nat_port_range": [10000, 20000],
+  "nat_filtering": "port_independent",
   "rcp2_v2": true,
   "tcp_punch": true
 }
@@ -104,6 +105,7 @@ Every message in both directions is length-prefixed:
 - `nat_type` (optional string): client-classified NAT behavior (`"unknown"`, `"public"`, `"cone"`, `"cone_verified"`, `"cone_unverified"`, `"symmetric_seq"`, `"symmetric_random"`, `"adm_seq"`, `"adm_random"`, `"apdm_seq"`, `"apdm_random"`, `"udp_blocked"`, normalized case-insensitively; unrecognized values are safely ignored as `None` for backward compatibility).
 - `nat_port_delta` (optional `i16`): observed sequential NAT port allocation step, clamped to `-1024..=1024`.
 - `nat_port_range` (optional `[u16; 2]`): observed NAT port allocation range hint `[min, max]` (`1 <= min <= max <= 65535`; invalid ranges or `0` ports are safely ignored as `None`).
+- `nat_filtering` (optional string, omitted when `None`): client-classified NAT filtering behavior normalized case-insensitively against the strict whitelist (`"unknown"`, `"endpoint_independent"`, `"port_independent"`, `"address_port_dependent"`; unrecognized values are safely ignored as `None` for backward compatibility).
 - `rcp2_v2` (optional bool, default `false`): declares support for `RCP2 v2` 48-byte HMAC-SHA256 authenticated punch packets; omitted by legacy (`< v0.2.5`) clients and treated as `false`.
 - `tcp_punch` (optional bool, default `false`): declares support for bilateral TCP simultaneous-open hole punching (`tcp_punch_offer` / `tcp_punch_request` / `tcp_punch_coord`). Omitted by legacy clients and treated as `false`.
 - `device_status_changed` broadcasts and `/api/v1/me/devices`, `/api/v1/devices` views also expose `app_version`, `arch`, `cpu_model`, `mac_address` (falling back to normalized `mac_addr` when `mac_address` is empty), `total_memory_mb`, `os_version`, `gpu_model`, `allow_remote_assist`, `allow_remote_control`, and `wol_capable` (`wol_enabled && valid(mac_addr)`). The internal WoL key `mac_addr` itself is **never** serialized in device list or status broadcasts.
@@ -318,13 +320,13 @@ Requests a same-account controlled host (`target_id`) to disconnect an active co
 }
 ```
 
-- `udp_probe_alt_addr` (optional string, omitted when disabled): secondary UDP STUN-lite echo-only endpoint (`:21119/udp` by default) used to distinguish Cone vs Symmetric NAT.
+- `udp_probe_alt_addr` (optional string, omitted when disabled): secondary UDP STUN-lite endpoint (`:21119/udp` by default) used for Cone vs Symmetric NAT classification, authenticated multi-egress extra IPv4 discovery, and `RCSP v3` cross-port NAT filtering replies.
 - `udp_probe_alt_ip_addr` (optional string, omitted when unset): optional self-hosted secondary public IP UDP STUN-lite probe address configured via `--udp-probe-alt-ip` / `RC_UDP_PROBE_ALT_IP` (default `None`; third-party public STUN is forbidden).
-- `udp_probe_token` (optional string): 32-char lowercase hex encoding of a random 16-byte per-connection probe token used in `RCSP v2` packets for constant-time cross-IP/dual-stack endpoint authentication.
+- `udp_probe_token` (optional string): 32-char lowercase hex encoding of a random 16-byte per-connection probe token used in `RCSP v2` and `RCSP v3` packets for constant-time cross-IP/dual-stack/multi-egress endpoint authentication and pre-authenticated NAT filtering probes.
 
 #### `heartbeat` (Client -> Server)
 
-Refreshes online TTL in `EphemeralStore`, updates `last_seen_at`, `last_lan_addrs`, and `last_public_ip` in `DeviceStore`, and optionally synchronizes `mac_addr` / `wol_enabled`, NAT telemetry (`nat_type`, `nat_port_delta`, `nat_port_range`), and observed signaling RTT (`rtt_ms`).
+Refreshes online TTL in `EphemeralStore`, updates `last_seen_at`, `last_lan_addrs`, and `last_public_ip` in `DeviceStore`, and optionally synchronizes `mac_addr` / `wol_enabled`, NAT telemetry (`nat_type`, `nat_port_delta`, `nat_port_range`, `nat_filtering`), and observed signaling RTT (`rtt_ms`).
 
 ```json
 {
@@ -335,12 +337,13 @@ Refreshes online TTL in `EphemeralStore`, updates `last_seen_at`, `last_lan_addr
   "nat_type": "cone",
   "nat_port_delta": 0,
   "nat_port_range": [10000, 20000],
+  "nat_filtering": "port_independent",
   "rtt_ms": 24
 }
 ```
 
 - `mac_addr` (optional string) and `wol_enabled` (optional bool): backward-compatible optional fields; omitted preserves stored values. Invalid non-empty `mac_addr` returns `error` (`code = "invalid_input"`).
-- `nat_type` / `nat_port_delta` / `nat_port_range` (optional): updates the peer's in-memory NAT profile using the same whitelist/clamping/range-validation rules as `register`.
+- `nat_type` / `nat_port_delta` / `nat_port_range` / `nat_filtering` (optional): updates the peer's in-memory NAT profile using the same whitelist/clamping/range-validation rules as `register` (`nat_filtering` is preserved when omitted).
 - `rtt_ms` (optional `u32`): client-observed heartbeat/signaling RTT in milliseconds; updates the server's per-peer EWMA smoothed RTT estimate (clamped to `0..=10_000` ms; when no sample has been observed, the peer's RTT estimate falls back to `0`).
 
 #### `heartbeat_ack` (Server -> Client)
@@ -368,12 +371,13 @@ Initiates P2P hole-punching coordination with `target_id`.
   "nat_type": "cone",
   "nat_port_delta": 0,
   "nat_port_range": [10000, 20000],
+  "nat_filtering": "port_independent",
   "takeover": false,
   "connection_mode": "auto"
 }
 ```
 
-- `nat_type` / `nat_port_delta` / `nat_port_range` (optional): updates the caller's in-memory NAT profile before issuing `punch_coord`.
+- `nat_type` / `nat_port_delta` / `nat_port_range` / `nat_filtering` (optional): updates the caller's in-memory NAT profile before issuing `punch_coord` (`nat_filtering` is preserved when omitted).
 - `takeover` (optional bool, `#[serde(default)]`, default `false`): when `true` and caller belongs to the same authenticated `owner_user_id` as `target_id`, allows taking over an in-session host.
 - `connection_mode` (optional string, `#[serde(default)]`, default `"auto"`): accepted values `"auto"` | `"p2p_only"` | `"tcp_relay"`. When set to `"p2p_only"`, the server **does not** allocate a fallback relay token in `EphemeralStore`, and emits `relay_token = ""` with `relay_fallback_after_ms` omitted (`None`) in both `punch_coord` messages. Other values (`None` / `"auto"` / `"tcp_relay"`) preserve the default fallback relay allocation behavior.
 - **In-session & takeover gate**: after verifying `allow_remote_control` and `allow_remote_assist` / same-account ownership, if `!target.active_controllers.is_empty()`:
@@ -418,6 +422,7 @@ Cancels an in-flight connection attempt (`session_id`) so the server immediately
   "peer_nat_port_delta": 3,
   "self_nat_port_range": [10000, 20000],
   "peer_nat_port_range": [30000, 40000],
+  "peer_nat_filtering": "port_independent",
   "peer_lan_addrs": ["192.168.1.20:50000"],
   "nonce": "a1b2c3d4",
   "punch_secret": "0123456789abcdef0123456789abcdef",
@@ -433,11 +438,12 @@ Cancels an in-flight connection attempt (`session_id`) so the server immediately
 ```
 
 - `peer_public_udp_addr`: legacy primary observed public UDP address of the peer (kept for backward compatibility; aligned to IPv4 when both peers have IPv4, else aligned to IPv6 when both peers have IPv6).
-- `peer_public_udp_addrs` (optional array, omitted when empty): all non-expired dual-stack public UDP addresses of the peer (IPv6 + IPv4, deduplicated).
+- `peer_public_udp_addrs` (optional array, omitted when empty): all non-expired dual-stack and multi-egress public UDP addresses of the peer (IPv6 + primary IPv4 + up to 3 extra authenticated IPv4 egress candidates, deduplicated by IPv4 address).
 - `self_public_udp_addr` (optional string): legacy primary observed public UDP address of the recipient (for hairpin / same-site detection).
-- `self_public_udp_addrs` (optional array, `#[serde(default)]`, omitted when empty): all non-expired dual-stack public UDP addresses of the recipient (IPv6 + IPv4, deduplicated) so dual-stack clients can perform full same-family same-site matching.
+- `self_public_udp_addrs` (optional array, `#[serde(default)]`, omitted when empty): all non-expired dual-stack and multi-egress public UDP addresses of the recipient (IPv6 + primary IPv4 + up to 3 extra authenticated IPv4 egress candidates, deduplicated) so dual-stack/multi-egress clients can perform full same-family same-site matching.
 - `peer_nat_type` / `peer_nat_port_delta` (optional): the peer's normalized NAT classification and port step hint.
 - `self_nat_port_range` / `peer_nat_port_range` (optional `[u16; 2]`): validated NAT port range hints (`[min, max]`, `1 <= min <= max <= 65535`) for the recipient and peer respectively.
+- `peer_nat_filtering` (optional string, omitted when `None`): the remote peer's normalized NAT filtering behavior (`"unknown"`, `"endpoint_independent"`, `"port_independent"`, or `"address_port_dependent"`).
 - `punch_secret` (optional string, omitted when `None`): 32-char lowercase hex encoding of a per-session 128-bit `OsRng` secret shared identically by both `client` and `host` for `RCP2 v2` HMAC-SHA256 punch authentication. Issued **only** when both `client` and `host` declared `rcp2_v2 == true` during `register`; otherwise omitted (`None`) so mixed or legacy clients fall back to 29-byte `RCP2 v1` interoperability.
 - `start_after_ms` (optional `u16`): fast-side punch launch delay in milliseconds, computed as `clamp((rtt_slow - rtt_fast) / 2, 0, 500)` for the lower-RTT peer and `0` for the slower peer (unsampled peers fall back to `0` ms).
 - `relay_fallback_after_ms` (optional `u16`): synchronized delay threshold in milliseconds (default `400`) after which both peers concurrently initiate Relay-first dialing; omitted (`None`) when `connect_request.connection_mode == "p2p_only"` (alongside `relay_token = ""`).
@@ -650,7 +656,7 @@ Sent before the server terminates the TCP signaling connection (e.g., admin disa
 
 A fixed-offset binary protocol used by peers to discover their NAT-mapped public UDP `IP:Port`, classify NAT mapping behavior, and publish dual-stack endpoints to `EphemeralStore`. All multi-byte integers are **big-endian**.
 
-### 3.1 Request Packet (`RCSP`, v1: 22 bytes / v2: 38 bytes)
+### 3.1 Request Packet (`RCSP`, v1: 22 bytes / v2: 38 bytes / v3: 39 bytes)
 
 **Version 1 (22 bytes, legacy IP-matched):**
 
@@ -670,15 +676,25 @@ A fixed-offset binary protocol used by peers to discover their NAT-mapped public
 +---------------+----------+-------------------------+------------------+------------------+
 ```
 
+**Version 3 (39 bytes, pre-authenticated NAT filtering & controlled-reply probe):**
+
+```text
++---------------+----------+-------------------------+------------------+------------------+-----------+
+| Magic (4 B)   | Ver (1B) | Device ID (9 B ASCII)   | Nonce (8 B)      | Token (16 B raw) | Flags(1B) |
+| "RCSP"        | 0x03     | e.g. "123456789"        | random 8 bytes   | udp_probe_token  | bitmask   |
++---------------+----------+-------------------------+------------------+------------------+-----------+
+```
+
 | Offset | Size | Field | Description |
 |---|---|---|---|
 | `0` | 4 B | `magic` | ASCII `"RCSP"` (`0x52 0x43 0x53 0x50`) |
-| `4` | 1 B | `ver` | Protocol version: `0x01` (22B) or `0x02` (38B) |
-| `5` | 9 B | `device_id` | 9-byte ASCII digits (e.g. `"123456789"`; `"000000000"` = anonymous probe without storing endpoint) |
+| `4` | 1 B | `ver` | Protocol version: `0x01` (22B), `0x02` (38B), or `0x03` (39B) |
+| `5` | 9 B | `device_id` | 9-byte ASCII digits (e.g. `"123456789"`; `"000000000"` = anonymous probe for v1/v2 only; **strictly rejected with zero reply in v3**) |
 | `14` | 8 B | `nonce` | Random 8-byte request nonce echoed verbatim in response |
-| `22` | 16 B | `token` | (`ver == 0x02` only) Raw 16-byte `udp_probe_token` issued in `registered` |
+| `22` | 16 B | `token` | (`ver == 0x02` or `0x03`) Raw 16-byte `udp_probe_token` issued in `registered` |
+| `38` | 1 B | `flags` | (`ver == 0x03` only) Bitmask allowed mask `0x07`: `0x01` = `FLAG_REPLY_ALT_PORT`, `0x02` = `FLAG_REPLY_ALT_IP` (mutually exclusive with `0x01`), `0x04` = `FLAG_NO_PERSIST` |
 
-Malformed packets or unsupported versions are silently dropped.
+Malformed packets, unsupported versions, unknown reserved `v3` flag bits (`flags & !0x07 != 0`), or conflicting `FLAG_REPLY_ALT_PORT | FLAG_REPLY_ALT_IP` bits are silently dropped.
 
 ### 3.2 Response Packet (`RCSA`, 20 bytes IPv4 / 32 bytes IPv6)
 
@@ -692,19 +708,35 @@ Malformed packets or unsupported versions are silently dropped.
 | Offset | Size | Field | Description |
 |---|---|---|---|
 | `0` | 4 B | `magic` | ASCII `"RCSA"` (`0x52 0x43 0x53 0x41`) |
-| `4` | 1 B | `ver` | Protocol version, `0x01` (unchanged for both v1 and v2 requests) |
+| `4` | 1 B | `ver` | Protocol version, `0x01` (unchanged across v1, v2, and v3 requests) |
 | `5` | 1 B | `ip_len` | `4` (IPv4) or `16` (IPv6) |
 | `6` | `ip_len` B | `ip_bytes` | Observed source IP octets |
 | `6 + ip_len` | 2 B | `port` | Observed source UDP port (`u16` big-endian) |
 | `8 + ip_len` | 8 B | `nonce` | Echoed 8-byte nonce from request |
 
-Under per-source-IP UDP rate limiting, the server immediately replies `RCSA` with the canonicalized source address (IPv4-mapped IPv6 addresses are normalized to IPv4) and then asynchronously queues the `EphemeralStore` update on the primary `:21116/udp` listener. When `device_id != "000000000"` and passes `9`-digit validation, `device_id -> observed_ip:port` is stored per address family (`rc:udp4:{did}` / `rc:udp6:{did}` + `rc:udp:{did}`) with TTL **only if**:
-- **`RCSP v1`**: `device_id` is currently online on authenticated TCP signaling from a matching canonical IP (`canonical_ip(peer.remote_addr.ip()) == canonical_src.ip()`).
-- **`RCSP v2`**: `device_id` is currently online on authenticated TCP signaling and constant-time comparison of `token == peer.udp_probe_token` succeeds (supporting multi-egress NAT pools and dual-stack TCP IPv6 + UDP IPv4 probing without requiring matching TCP/UDP source IPs).
+Under per-source-IP UDP rate limiting:
+- **`RCSP v1` / `RCSP v2`**: the server immediately replies `RCSA` with the canonicalized source address (IPv4-mapped IPv6 addresses are normalized to IPv4) and then asynchronously queues the `EphemeralStore` update (carrying `conn_id` so stale in-flight packets from replaced connections are discarded before persistence). When `device_id != "000000000"` and passes `9`-digit validation, `device_id -> observed_ip:port` is stored per address family (`rc:udp4:{did}` / `rc:udp6:{did}` + `rc:udp:{did}`) on the primary `:21116/udp` listener with TTL **only if**:
+  - **`RCSP v1`**: `device_id` is currently online on authenticated TCP signaling from a matching canonical IP (`canonical_ip(peer.remote_addr.ip()) == canonical_src.ip()`).
+  - **`RCSP v2`**: `device_id` is currently online on authenticated TCP signaling and constant-time comparison of `token == peer.udp_probe_token` succeeds (supporting multi-egress NAT pools and dual-stack TCP IPv6 + UDP IPv4 probing without requiring matching TCP/UDP source IPs).
+  - When primary IPv4 updates to a different IP while the previous primary IPv4 is still live, the previous primary IPv4 is demoted into the extra IPv4 candidate list with TTL capped at `min(remaining_ttl, 60s)` to preserve multi-egress candidates across NAT egress drift.
+- **`RCSP v3` (Pre-Authenticated & Zero-Amplification)**:
+  - **Strict pre-authentication BEFORE any `send_to`**: `device_id` MUST NOT be `"000000000"`, MUST be a valid online 9-digit device, and `token` MUST pass constant-time verification against `peer.udp_probe_token`. Any failure is silently dropped with **zero replies** (no primary or secondary `RCSA`), eliminating anonymous reflection.
+  - **Zero amplification**: `RCSP v3` request is fixed at `39` bytes while `RCSA` replies are `20` bytes (IPv4) or `32` bytes (IPv6), strictly `< 39` bytes (`amplification < 1.0x`).
+  - **`FLAG_REPLY_ALT_PORT` (`0x01`)**: replies **only** from the registered secondary UDP socket (`:21119/udp`, primary stays silent) after adapting the target address family (`V4 ↔ V4-mapped-V6` only on dual-stack `[::]` sockets; incompatible families such as V4-socket↔V6-target or `[::1]`-socket↔V4-target are safely skipped) and **never** writes to `EphemeralStore`.
+  - **`FLAG_REPLY_ALT_IP` (`0x02`)**: reserved for future in-process alt-IP socket binding; currently ignored without reply or persistence.
+  - **Standard `V3` echo (neither `0x01` nor `0x02`)**: replies `RCSA` on the receiving socket; persists via the `conn_id`-checked async queue **only** when `FLAG_NO_PERSIST` (`0x04`) is unset (following the listener's `Primary` or `ExtraEgressOnly` persistence mode).
 
-### 3.3 Secondary UDP Probe Port (`:21119/udp`)
+### 3.3 Secondary UDP Probe Port (`:21119/udp`) & Multi-Egress Persistence
 
-By default (`--udp-probe-alt` / `RC_UDP_PROBE_ALT_ADDR` unset), `rc-server` binds a second UDP probe socket on the same IP as `--signal` at `signal_port + 3` (`:21119/udp` when `--signal` is `:21116`, `:0` when `--signal` is `:0`, disabled if port addition overflows; explicitly configurable or disabled via `"disabled"` / `"none"`). Conflict checking is transport-aware (TCP `--web-addr` on `:21119/tcp` does not conflict with UDP `:21119/udp`). The secondary port shares the same per-IP UDP rate limiter and replies with identical `RCSA` echo packets, **but never writes to or overwrites `EphemeralStore`**.
+By default (`--udp-probe-alt` / `RC_UDP_PROBE_ALT_ADDR` unset), `rc-server` binds a second UDP probe socket on the same IP as `--signal` at `signal_port + 3` (`:21119/udp` when `--signal` is `:21116`, `:0` when `--signal` is `:0`, disabled if port addition overflows; explicitly configurable or disabled via `"disabled"` / `"none"`). Conflict checking is transport-aware (TCP `--web-addr` on `:21119/tcp` does not conflict with UDP `:21119/udp`). The secondary port shares the same per-IP UDP rate limiter and provides two capabilities:
+
+1. **Authenticated multi-egress IPv4 candidate persistence (`ExtraEgressOnly`)**:
+   - Replies `RCSA` to `RCSP v1`/`v2` probes (and pre-authenticated `RCSP v3` probes), and **never** overwrites the device's primary IPv4/IPv6 mapping.
+   - For authenticated IPv4 `RCSP v2` probes (and `RCSP v3` probes without `FLAG_NO_PERSIST` / `FLAG_REPLY_ALT_*`) whose source IPv4 differs from the device's active primary IPv4, asynchronously stores up to **3 extra IPv4 egress candidates** per device (`rc:udp4_extra:{did}` in Redis, `extra_v4` in `MemoryEphemeralStore`, deduplicated by `Ipv4Addr`, evicted by earliest expiry) and exposes them alongside `[v6?, primary_v4?]` in `punch_coord.peer_public_udp_addrs` / `self_public_udp_addrs`.
+   - Anonymous probes, `RCSP v1`, IPv6 sources, and probes matching the current primary IPv4 are never written as extra candidates.
+   - On every new TCP `register` activation (after the new `conn_id` and `udp_probe_token` take effect and before `registered` is sent), stale extra IPv4 candidates are cleared via `clear_extra_public_udp` so network switches never leak old egress IPs.
+2. **Cross-port NAT filtering reply socket**:
+   - Registers its `Arc<UdpSocket>` on `SignalHub` with an RAII `Drop` guard (clearing the slot on graceful shutdown or task abort only when `Arc::ptr_eq` matches, preventing stale-guard clobbering across restarts) so the primary `:21116/udp` listener can emit `RCSP v3` `FLAG_REPLY_ALT_PORT` replies from `:21119/udp`.
 
 ---
 
