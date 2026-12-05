@@ -45,12 +45,13 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-rabbitcontrol}:${POSTGRES_PASSWORD:-change-me-strong-password}@postgres:5432/${POSTGRES_DB:-rabbitcontrol}}
       REDIS_URL: ${REDIS_URL:-}
-      RC_HTTP_ADDR: ${RC_HTTP_ADDR:-0.0.0.0:21118}
+      # Leave empty to use dual-stack default ([::]:21118 / [::]:21116 / [::]:21117, with automatic IPv4 fallback):
+      RC_HTTP_ADDR: ${RC_HTTP_ADDR:-}
       RC_WEB_ADDR: ${RC_WEB_ADDR:-}
-      RC_SIGNAL_ADDR: ${RC_SIGNAL_ADDR:-0.0.0.0:21116}
-      # Defaults to RC_SIGNAL_ADDR IP + port+3 (0.0.0.0:21119/udp); set "disabled" or "none" to disable
+      RC_SIGNAL_ADDR: ${RC_SIGNAL_ADDR:-}
+      # Defaults to RC_SIGNAL_ADDR IP + port+3 ([::]:21119/udp); set "disabled" or "none" to disable
       RC_UDP_PROBE_ALT_ADDR: ${RC_UDP_PROBE_ALT_ADDR:-}
-      RC_RELAY_ADDR: ${RC_RELAY_ADDR:-0.0.0.0:21117}
+      RC_RELAY_ADDR: ${RC_RELAY_ADDR:-}
       RC_LISTEN_BACKLOG: ${RC_LISTEN_BACKLOG:-4096}
       RC_PUBLIC_HOST: ${RC_PUBLIC_HOST:-}
       RC_TLS_SAN: ${RC_TLS_SAN:-}

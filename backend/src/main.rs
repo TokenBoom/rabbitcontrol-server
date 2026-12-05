@@ -9,7 +9,6 @@ use chrono::Utc;
 use clap::Parser;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
-use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
@@ -24,14 +23,16 @@ use rc_server::pki::PkiAuthority;
 use rc_server::relay::{RelayConfig, RelayServer};
 use rc_server::signal::{SignalConfig, SignalHub};
 use rc_server::store::{AuthStore, DeviceStore, PgDeviceStore, PkiStore};
-use rc_server::{bind_tcp_listener, DEFAULT_TCP_LISTEN_BACKLOG};
+use rc_server::{
+    bind_tcp_listener, bind_tcp_listener_with_fallback, bind_udp_socket, DEFAULT_TCP_LISTEN_BACKLOG,
+};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const DEFAULT_HTTP_ADDR: &str = "0.0.0.0:21118";
-const DEFAULT_SIGNAL_ADDR: &str = "0.0.0.0:21116";
-const DEFAULT_RELAY_ADDR: &str = "0.0.0.0:21117";
+const DEFAULT_HTTP_ADDR: &str = "[::]:21118";
+const DEFAULT_SIGNAL_ADDR: &str = "[::]:21116";
+const DEFAULT_RELAY_ADDR: &str = "[::]:21117";
 const DEFAULT_LOG_FILTER: &str = "info,rc_server=info,tower_http=info";
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -42,7 +43,7 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
     about = "RabbitControl Rust Rendezvous, Mandatory mTLS TCP Relay, and Admin REST API Server"
 )]
 struct Args {
-    /// Axum HTTPS/HTTP Admin, Auth, PKI & Web UI listen address [default: 0.0.0.0:21118]
+    /// Axum HTTPS/HTTP Admin, Auth, PKI & Web UI listen address [default: [::]:21118 (dual-stack, falls back to 0.0.0.0:21118)]
     #[arg(long, env = "RC_HTTP_ADDR", value_name = "ADDR")]
     http: Option<String>,
 
@@ -50,11 +51,11 @@ struct Args {
     #[arg(long = "web-addr", env = "RC_WEB_ADDR", value_name = "ADDR")]
     web_addr: Option<String>,
 
-    /// Native TLS 1.3 TCP framed signaling + UDP STUN-lite probe listen address [default: 0.0.0.0:21116]
+    /// Native TLS 1.3 TCP framed signaling + UDP STUN-lite probe listen address [default: [::]:21116 (dual-stack, falls back to 0.0.0.0:21116)]
     #[arg(long, env = "RC_SIGNAL_ADDR", value_name = "ADDR")]
     signal: Option<String>,
 
-    /// Optional secondary UDP STUN-lite echo-only probe listen address [default: same IP as --signal, port+3 (e.g. 0.0.0.0:21119); set "disabled" or "none" to disable]
+    /// Optional secondary UDP STUN-lite echo-only probe listen address [default: same IP as --signal, port+3 (e.g. [::]:21119); set "disabled" or "none" to disable]
     #[arg(
         long = "udp-probe-alt",
         env = "RC_UDP_PROBE_ALT_ADDR",
@@ -70,7 +71,7 @@ struct Args {
     )]
     udp_probe_alt_ip: Option<String>,
 
-    /// Mandatory TLS 1.3 mTLS TCP relay listen address (RCR1 binary handshake) [default: 0.0.0.0:21117]
+    /// Mandatory TLS 1.3 mTLS TCP relay listen address (RCR1 binary handshake) [default: [::]:21117 (dual-stack, falls back to 0.0.0.0:21117)]
     #[arg(long, env = "RC_RELAY_ADDR", value_name = "ADDR")]
     relay: Option<String>,
 
@@ -140,11 +141,15 @@ enum UdpProbeAltIpSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedConfig {
     http: SocketAddr,
+    http_is_default: bool,
     web_addr: Option<SocketAddr>,
     signal: SocketAddr,
+    signal_is_default: bool,
     udp_probe_alt: Option<SocketAddr>,
+    udp_probe_alt_is_default: bool,
     udp_probe_alt_ip: Option<UdpProbeAltIpSpec>,
     relay: SocketAddr,
+    relay_is_default: bool,
     database_url: String,
     redis_url: Option<String>,
     public_host: Option<String>,
@@ -187,10 +192,15 @@ fn parse_socket_addr_or_default(
     raw: Option<String>,
     default_addr: &str,
     name: &str,
-) -> Result<SocketAddr, String> {
-    let val = trim_non_empty(raw).unwrap_or_else(|| default_addr.to_string());
-    val.parse::<SocketAddr>()
-        .map_err(|err| format!("invalid socket address '{val}' for {name}: {err}"))
+) -> Result<(SocketAddr, bool), String> {
+    let (val, is_default) = match trim_non_empty(raw) {
+        Some(v) => (v, false),
+        None => (default_addr.to_string(), true),
+    };
+    let parsed = val
+        .parse::<SocketAddr>()
+        .map_err(|err| format!("invalid socket address '{val}' for {name}: {err}"))?;
+    Ok((parsed, is_default))
 }
 
 fn parse_optional_socket_addr(
@@ -238,31 +248,49 @@ fn resolve_log_filter(env_lookup: impl Fn(&str) -> Option<String>) -> String {
 }
 
 fn addrs_conflict(a: SocketAddr, b: SocketAddr) -> bool {
-    a.port() != 0
-        && a.port() == b.port()
-        && a.is_ipv4() == b.is_ipv4()
-        && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+    if a.port() == 0 || a.port() != b.port() {
+        return false;
+    }
+    let a_ip = a.ip().to_canonical();
+    let b_ip = b.ip().to_canonical();
+    if a_ip == b_ip {
+        return true;
+    }
+    // Dual-stack `[::]` accepts both IPv6 and IPv4 on the same port.
+    let a_dual = a_ip.is_ipv6() && a_ip.is_unspecified();
+    let b_dual = b_ip.is_ipv6() && b_ip.is_unspecified();
+    if a_dual || b_dual {
+        return true;
+    }
+    a_ip.is_ipv4() == b_ip.is_ipv4() && (a_ip.is_unspecified() || b_ip.is_unspecified())
 }
 
 fn resolve_udp_probe_alt(
     raw: Option<String>,
     signal: SocketAddr,
-) -> Result<Option<SocketAddr>, String> {
+) -> Result<(Option<SocketAddr>, bool), String> {
     let Some(val) = trim_non_empty(raw) else {
         if signal.port() == 0 {
-            return Ok(Some(SocketAddr::new(signal.ip(), 0)));
+            return Ok((Some(SocketAddr::new(signal.ip(), 0)), true));
         }
-        return Ok(signal
-            .port()
-            .checked_add(3)
-            .map(|port| SocketAddr::new(signal.ip(), port)));
+        return Ok((
+            signal
+                .port()
+                .checked_add(3)
+                .map(|port| SocketAddr::new(signal.ip(), port)),
+            true,
+        ));
     };
     if val.eq_ignore_ascii_case("disabled") || val.eq_ignore_ascii_case("none") {
-        return Ok(None);
+        return Ok((None, false));
     }
-    val.parse::<SocketAddr>().map(Some).map_err(|err| {
-        format!("invalid socket address '{val}' for --udp-probe-alt / RC_UDP_PROBE_ALT_ADDR: {err}")
-    })
+    val.parse::<SocketAddr>()
+        .map(|addr| (Some(addr), false))
+        .map_err(|err| {
+            format!(
+                "invalid socket address '{val}' for --udp-probe-alt / RC_UDP_PROBE_ALT_ADDR: {err}"
+            )
+        })
 }
 
 fn resolve_udp_probe_alt_ip(raw: Option<String>) -> Result<Option<UdpProbeAltIpSpec>, String> {
@@ -315,16 +343,18 @@ fn resolve_config(
     args: Args,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<ResolvedConfig, String> {
-    let http = parse_socket_addr_or_default(args.http, DEFAULT_HTTP_ADDR, "--http / RC_HTTP_ADDR")?;
+    let (http, http_is_default) =
+        parse_socket_addr_or_default(args.http, DEFAULT_HTTP_ADDR, "--http / RC_HTTP_ADDR")?;
     let web_addr = parse_optional_socket_addr(args.web_addr, "--web-addr / RC_WEB_ADDR")?;
-    let signal = parse_socket_addr_or_default(
+    let (signal, signal_is_default) = parse_socket_addr_or_default(
         args.signal,
         DEFAULT_SIGNAL_ADDR,
         "--signal / RC_SIGNAL_ADDR",
     )?;
-    let udp_probe_alt = resolve_udp_probe_alt(args.udp_probe_alt, signal)?;
+    let (udp_probe_alt, udp_probe_alt_is_default) =
+        resolve_udp_probe_alt(args.udp_probe_alt, signal)?;
     let udp_probe_alt_ip = resolve_udp_probe_alt_ip(args.udp_probe_alt_ip)?;
-    let relay =
+    let (relay, relay_is_default) =
         parse_socket_addr_or_default(args.relay, DEFAULT_RELAY_ADDR, "--relay / RC_RELAY_ADDR")?;
 
     if let Some(addr) = web_addr {
@@ -369,11 +399,15 @@ fn resolve_config(
 
     Ok(ResolvedConfig {
         http,
+        http_is_default,
         web_addr,
         signal,
+        signal_is_default,
         udp_probe_alt,
+        udp_probe_alt_is_default,
         udp_probe_alt_ip,
         relay,
+        relay_is_default,
         database_url,
         redis_url,
         public_host,
@@ -397,7 +431,7 @@ fn format_advertised_addr(public_host: Option<&str>, bind: SocketAddr) -> String
         }
     } else if bind.ip().is_unspecified() {
         if bind.is_ipv6() {
-            format!("[::1]:{}", bind.port())
+            format!("localhost:{}", bind.port())
         } else {
             format!("127.0.0.1:{}", bind.port())
         }
@@ -566,21 +600,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 5. Bind all network sockets upfront so address conflicts fail fast.
-    let signal_listener = bind_tcp_listener(cfg.signal, cfg.listen_backlog)?;
+    let signal_listener =
+        bind_tcp_listener_with_fallback(cfg.signal, cfg.signal_is_default, cfg.listen_backlog)?;
     let signal_local = signal_listener.local_addr()?;
-    let udp_socket = Arc::new(UdpSocket::bind(signal_local).await?);
+    let udp_socket = Arc::new(bind_udp_socket(signal_local)?);
     let udp_local = udp_socket.local_addr()?;
     let udp_alt_socket = match cfg.udp_probe_alt {
-        Some(alt_bind) => Some(Arc::new(UdpSocket::bind(alt_bind).await?)),
+        Some(alt_bind) => {
+            let effective_alt = if cfg.udp_probe_alt_is_default {
+                SocketAddr::new(signal_local.ip(), alt_bind.port())
+            } else {
+                alt_bind
+            };
+            Some(Arc::new(bind_udp_socket(effective_alt)?))
+        }
         None => None,
     };
     let udp_alt_local = udp_alt_socket
         .as_ref()
         .map(|s| s.local_addr())
         .transpose()?;
-    let relay_listener = bind_tcp_listener(cfg.relay, cfg.listen_backlog)?;
+    let relay_listener =
+        bind_tcp_listener_with_fallback(cfg.relay, cfg.relay_is_default, cfg.listen_backlog)?;
     let relay_local = relay_listener.local_addr()?;
-    let http_listener = bind_tcp_listener(cfg.http, cfg.listen_backlog)?;
+    let http_listener =
+        bind_tcp_listener_with_fallback(cfg.http, cfg.http_is_default, cfg.listen_backlog)?;
     let http_local = http_listener.local_addr()?;
     let web_listener = match cfg.web_addr {
         Some(web_bind) => Some(bind_tcp_listener(web_bind, cfg.listen_backlog)?),
@@ -887,352 +931,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    fn empty_args() -> Args {
-        Args {
-            http: None,
-            web_addr: None,
-            signal: None,
-            udp_probe_alt: None,
-            udp_probe_alt_ip: None,
-            relay: None,
-            database_url: None,
-            redis_url: None,
-            public_host: None,
-            tls_san: Vec::new(),
-            plain_http: None,
-            web_dir: None,
-            init_admin_email: None,
-            admin_token: None,
-            cors_origin: Vec::new(),
-            listen_backlog: None,
-            allow_server_wol: None,
-        }
-    }
-
-    fn lookup_from<'a>(map: &'a HashMap<&'a str, &'a str>) -> impl Fn(&str) -> Option<String> + 'a {
-        move |k| map.get(k).map(|v| (*v).to_string())
-    }
-
-    #[test]
-    fn resolve_config_handles_empty_env_defaults_and_fallbacks() {
-        let mut args = empty_args();
-        args.http = Some("  ".into());
-        args.web_addr = Some("  ".into());
-        args.signal = Some(String::new());
-        args.relay = Some("".into());
-        args.database_url = Some("   ".into());
-        args.redis_url = Some("".into());
-        args.public_host = Some("  ".into());
-        args.tls_san = vec!["".into(), " relay.example.com ".into(), "  ".into()];
-        args.plain_http = Some("  ".into());
-        args.web_dir = Some("  ".into());
-        args.init_admin_email = Some("".into());
-        args.admin_token = Some(" ".into());
-        args.cors_origin = vec![" ".into(), "https://admin.example.com".into()];
-        args.listen_backlog = Some("".into());
-
-        let env = HashMap::from([
-            (
-                "RC_DATABASE_URL",
-                "postgres://user:pass@postgres:5432/rabbitcontrol",
-            ),
-            ("RC_REDIS_URL", "redis://redis:6379"),
-        ]);
-
-        let cfg = resolve_config(args, lookup_from(&env)).unwrap();
-        assert_eq!(cfg.http, DEFAULT_HTTP_ADDR.parse().unwrap());
-        assert_eq!(cfg.web_addr, None);
-        assert_eq!(cfg.signal, DEFAULT_SIGNAL_ADDR.parse().unwrap());
-        assert_eq!(cfg.udp_probe_alt, Some("0.0.0.0:21119".parse().unwrap()));
-        assert_eq!(cfg.relay, DEFAULT_RELAY_ADDR.parse().unwrap());
-        assert_eq!(
-            cfg.database_url,
-            "postgres://user:pass@postgres:5432/rabbitcontrol"
-        );
-        assert_eq!(cfg.redis_url.as_deref(), Some("redis://redis:6379"));
-        assert_eq!(cfg.public_host, None);
-        assert_eq!(cfg.tls_san, vec!["relay.example.com".to_string()]);
-        assert!(!cfg.plain_http);
-        assert_eq!(cfg.web_dir, None);
-        assert_eq!(cfg.init_admin_email, None);
-        assert_eq!(cfg.admin_token, None);
-        assert_eq!(
-            cfg.cors_origin,
-            vec!["https://admin.example.com".to_string()]
-        );
-        assert_eq!(cfg.listen_backlog, DEFAULT_TCP_LISTEN_BACKLOG);
-    }
-
-    #[test]
-    fn resolve_config_accepts_bool_variants_and_cli_override() {
-        for raw in ["true", "TRUE", "1", "yes", "On"] {
-            let mut args = empty_args();
-            args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-            args.plain_http = Some(raw.into());
-            let env = HashMap::new();
-            let cfg = resolve_config(args, lookup_from(&env)).unwrap();
-            assert!(cfg.plain_http, "expected '{raw}' to parse true");
-        }
-        for raw in ["false", "FALSE", "0", "no", "Off"] {
-            let mut args = empty_args();
-            args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-            args.plain_http = Some(raw.into());
-            let env = HashMap::new();
-            let cfg = resolve_config(args, lookup_from(&env)).unwrap();
-            assert!(!cfg.plain_http, "expected '{raw}' to parse false");
-        }
-
-        // Clap flag without value sets plain_http=true without swallowing subsequent flags.
-        let parsed = Args::try_parse_from([
-            "rc-server",
-            "--database-url",
-            "postgres://cli:p@db/rc",
-            "--plain-http",
-            "--http",
-            "127.0.0.1:29999",
-            "--listen-backlog",
-            "8192",
-        ])
-        .unwrap();
-        let env = HashMap::from([("RC_DATABASE_URL", "postgres://env/ignored")]);
-        let cfg = resolve_config(parsed, lookup_from(&env)).unwrap();
-        assert_eq!(cfg.database_url, "postgres://cli:p@db/rc");
-        assert!(cfg.plain_http);
-        assert_eq!(cfg.http, "127.0.0.1:29999".parse().unwrap());
-        assert_eq!(cfg.listen_backlog, 8192);
-    }
-
-    #[test]
-    fn resolve_config_rejects_invalid_or_missing_values() {
-        let env = HashMap::new();
-
-        // Missing database URL
-        let err = resolve_config(empty_args(), lookup_from(&env)).unwrap_err();
-        assert!(err.contains("missing required database URL"), "{err}");
-
-        // Invalid socket address
-        let mut args = empty_args();
-        args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-        args.http = Some("not-an-addr".into());
-        assert!(resolve_config(args, lookup_from(&env)).is_err());
-
-        // Invalid boolean
-        let mut args = empty_args();
-        args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-        args.plain_http = Some("maybe".into());
-        assert!(resolve_config(args, lookup_from(&env)).is_err());
-
-        // Zero listen backlog
-        let mut args = empty_args();
-        args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-        args.listen_backlog = Some("0".into());
-        assert!(resolve_config(args, lookup_from(&env)).is_err());
-
-        // Invalid web_addr
-        let mut args = empty_args();
-        args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-        args.web_addr = Some("not-an-addr".into());
-        assert!(resolve_config(args, lookup_from(&env)).is_err());
-
-        // web_addr conflicting with http / signal / relay (exact or wildcard/loopback same port)
-        for conflict in [
-            "0.0.0.0:21118",
-            "127.0.0.1:21118",
-            "0.0.0.0:21116",
-            "127.0.0.1:21116",
-            "0.0.0.0:21117",
-        ] {
-            let mut args = empty_args();
-            args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-            args.web_addr = Some(conflict.into());
-            let err = resolve_config(args, lookup_from(&env)).unwrap_err();
-            assert!(err.contains("--web-addr / RC_WEB_ADDR"), "{err}");
-        }
-
-        // IPv6 wildcard [::]:21118 conflicts with [::1]:21118
-        let mut args = empty_args();
-        args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-        args.http = Some("[::]:21118".into());
-        args.web_addr = Some("[::1]:21118".into());
-        let err = resolve_config(args, lookup_from(&env)).unwrap_err();
-        assert!(err.contains("--web-addr / RC_WEB_ADDR"), "{err}");
-    }
-
-    #[test]
-    fn resolve_config_parses_valid_web_addr() {
-        let env = HashMap::new();
-        let parsed = Args::try_parse_from([
-            "rc-server",
-            "--database-url",
-            "postgres://cli:p@db/rc",
-            "--web-addr",
-            "127.0.0.1:21119",
-        ])
-        .unwrap();
-        let cfg = resolve_config(parsed, lookup_from(&env)).unwrap();
-        assert_eq!(cfg.web_addr, Some("127.0.0.1:21119".parse().unwrap()));
-    }
-
-    #[test]
-    fn resolve_log_filter_prefers_rust_log_then_rc_log_then_default() {
-        let empty = HashMap::new();
-        assert_eq!(resolve_log_filter(lookup_from(&empty)), DEFAULT_LOG_FILTER);
-
-        let only_rc = HashMap::from([("RUST_LOG", "  "), ("RC_LOG", "debug")]);
-        assert_eq!(resolve_log_filter(lookup_from(&only_rc)), "debug");
-
-        let both = HashMap::from([("RUST_LOG", "warn"), ("RC_LOG", "debug")]);
-        assert_eq!(resolve_log_filter(lookup_from(&both)), "warn");
-    }
-
-    #[test]
-    fn resolve_config_parses_allow_server_wol_default_false() {
-        let env = HashMap::new();
-        let parsed =
-            Args::try_parse_from(["rc-server", "--database-url", "postgres://cli:p@db/rc"])
-                .unwrap();
-        let cfg = resolve_config(parsed, lookup_from(&env)).unwrap();
-        assert!(!cfg.allow_server_wol);
-
-        let parsed_true = Args::try_parse_from([
-            "rc-server",
-            "--database-url",
-            "postgres://cli:p@db/rc",
-            "--allow-server-wol=true",
-        ])
-        .unwrap();
-        let cfg_true = resolve_config(parsed_true, lookup_from(&env)).unwrap();
-        assert!(cfg_true.allow_server_wol);
-
-        let env_fallback = HashMap::from([("RC_ALLOW_SERVER_WOL", "true")]);
-        let parsed_env =
-            Args::try_parse_from(["rc-server", "--database-url", "postgres://cli:p@db/rc"])
-                .unwrap();
-        let cfg_env = resolve_config(parsed_env, lookup_from(&env_fallback)).unwrap();
-        assert!(cfg_env.allow_server_wol);
-    }
-
-    #[test]
-    fn resolve_config_handles_udp_probe_alt_defaults_disable_and_udp_conflicts() {
-        let env = HashMap::new();
-
-        // 1. Signal port 0 -> alt port 0 on same IP.
-        let mut args = empty_args();
-        args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-        args.signal = Some("127.0.0.1:0".into());
-        let cfg = resolve_config(args, lookup_from(&env)).unwrap();
-        assert_eq!(cfg.udp_probe_alt, Some("127.0.0.1:0".parse().unwrap()));
-
-        // 2. Signal port near u16::MAX -> overflow safely disables alt port.
-        let mut args = empty_args();
-        args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-        args.signal = Some("127.0.0.1:65534".into());
-        let cfg = resolve_config(args, lookup_from(&env)).unwrap();
-        assert_eq!(cfg.udp_probe_alt, None);
-
-        // 3. Explicit "disabled" / "none" (case-insensitive) disables alt port.
-        for val in ["disabled", "DISABLED", "none", "None"] {
-            let mut args = empty_args();
-            args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-            args.udp_probe_alt = Some(val.into());
-            let cfg = resolve_config(args, lookup_from(&env)).unwrap();
-            assert_eq!(
-                cfg.udp_probe_alt, None,
-                "expected '{val}' to disable alt port"
-            );
-        }
-
-        // 4. TCP --web-addr on :21119 does NOT conflict with default UDP :21119!
-        let mut args = empty_args();
-        args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-        args.web_addr = Some("0.0.0.0:21119".into());
-        let cfg = resolve_config(args, lookup_from(&env)).unwrap();
-        assert_eq!(cfg.web_addr, Some("0.0.0.0:21119".parse().unwrap()));
-        assert_eq!(cfg.udp_probe_alt, Some("0.0.0.0:21119".parse().unwrap()));
-
-        // 5. Explicit --udp-probe-alt conflicting with primary UDP --signal IS rejected.
-        let mut args = empty_args();
-        args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-        args.udp_probe_alt = Some("127.0.0.1:21116".into());
-        let err = resolve_config(args, lookup_from(&env)).unwrap_err();
-        assert!(err.contains("--udp-probe-alt"), "{err}");
-
-        // 6. Invalid --udp-probe-alt address is rejected.
-        let mut args = empty_args();
-        args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-        args.udp_probe_alt = Some("not-an-addr".into());
-        assert!(resolve_config(args, lookup_from(&env)).is_err());
-    }
-
-    #[test]
-    fn resolve_config_handles_udp_probe_alt_ip_validation_and_formatting() {
-        let env = HashMap::new();
-
-        // Default is None (no third-party public STUN).
-        let parsed_default =
-            Args::try_parse_from(["rc-server", "--database-url", "postgres://cli:p@db/rc"])
-                .unwrap();
-        let cfg_default = resolve_config(parsed_default, lookup_from(&env)).unwrap();
-        assert_eq!(cfg_default.udp_probe_alt_ip, None);
-        assert_eq!(
-            format_udp_probe_alt_ip(cfg_default.udp_probe_alt_ip, 21116),
-            None
-        );
-
-        // Explicit IP:port and IPv6:port are accepted.
-        let parsed_sock = Args::try_parse_from([
-            "rc-server",
-            "--database-url",
-            "postgres://cli:p@db/rc",
-            "--udp-probe-alt-ip",
-            "198.51.100.2:21116",
-        ])
-        .unwrap();
-        let cfg_sock = resolve_config(parsed_sock, lookup_from(&env)).unwrap();
-        assert_eq!(
-            format_udp_probe_alt_ip(cfg_sock.udp_probe_alt_ip, 21116).as_deref(),
-            Some("198.51.100.2:21116")
-        );
-
-        // Bare IP inherits the primary UDP probe port.
-        let mut args = empty_args();
-        args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-        args.udp_probe_alt_ip = Some("198.51.100.2".into());
-        let cfg_ip = resolve_config(args, lookup_from(&env)).unwrap();
-        assert_eq!(
-            format_udp_probe_alt_ip(cfg_ip.udp_probe_alt_ip, 21116).as_deref(),
-            Some("198.51.100.2:21116")
-        );
-
-        // "disabled" / "none" clears it.
-        for val in ["disabled", "none", "  "] {
-            let mut args = empty_args();
-            args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-            args.udp_probe_alt_ip = Some(val.into());
-            let cfg = resolve_config(args, lookup_from(&env)).unwrap();
-            assert_eq!(cfg.udp_probe_alt_ip, None);
-        }
-
-        // Reject third-party STUN hostnames, unspecified IPs, zero ports, and malformed values.
-        for bad in [
-            "stun.cloudflare.com:3478",
-            "stun.qq.com:3478",
-            "0.0.0.0:21116",
-            "0.0.0.0",
-            "198.51.100.2:0",
-            "not-an-addr",
-        ] {
-            let mut args = empty_args();
-            args.database_url = Some("postgres://u:p@127.0.0.1/rc".into());
-            args.udp_probe_alt_ip = Some(bad.into());
-            assert!(
-                resolve_config(args, lookup_from(&env)).is_err(),
-                "expected '{bad}' to be rejected"
-            );
-        }
-    }
-}
+#[path = "main_tests.rs"]
+mod tests;

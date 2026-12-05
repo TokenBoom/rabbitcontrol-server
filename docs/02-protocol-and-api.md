@@ -20,12 +20,12 @@ This document defines the exact wire protocols, storage contracts, and HTTP REST
 
 | Service | Default Listen | Transport | Purpose |
 |---|---|---|---|
-| Native TCP Signaling | `:21116` | TCP (`TCP_NODELAY=true`, TLS 1.3 default; `--no-tls` opt-out) | Framed JSON signaling (**NO WebSocket**): device/owner registration (`access_token`, `device_pubkey`), `UpdateAssistState`, `DeviceStatusChanged`, P2P punch coordination (`punch_coord` with dual-stack endpoints & NAT hints) & `OwnerGrantTicket` issuance, relay token allocation, device/user kick |
-| UDP STUN-lite Probe (Primary) | `:21116` | UDP | Dual-stack public `IP:Port` discovery (`RCSP` v1/v2 → `RCSA`) and `EphemeralStore` NAT mapping publication |
-| UDP STUN-lite Probe (Secondary) | `:21119` (configurable via `--udp-probe-alt` / `RC_UDP_PROBE_ALT_ADDR`; defaults to `--signal` IP + port+3, `"disabled"`/`"none"` to disable) | UDP | Echo-only `RCSA` probe target for client-side Cone vs Symmetric NAT classification; shares per-IP rate limiter and **never** overwrites `EphemeralStore` |
+| Native TCP Signaling | `[::]:21116` (dual-stack `IPV6_V6ONLY=false`; auto-falls back to `0.0.0.0:21116` if IPv6 unavailable) | TCP (`TCP_NODELAY=true`, mandatory TLS 1.3) | Framed JSON signaling (**NO WebSocket**): device/owner registration (`access_token`, `device_pubkey`), `UpdateAssistState`, `DeviceStatusChanged`, P2P punch coordination (`punch_coord` with dual-stack endpoints & NAT hints) & `OwnerGrantTicket` issuance, relay token allocation, device/user kick |
+| UDP STUN-lite Probe (Primary) | `[::]:21116` (follows `--signal` bound IP, dual-stack `IPV6_V6ONLY=false`) | UDP | Dual-stack public `IP:Port` discovery (`RCSP` v1/v2 → `RCSA`) and `EphemeralStore` NAT mapping publication; per-source rate limit (`/32` IPv4, `/64` IPv6, preserving `64:ff9b::/96` & `::ffff:0:0:0/96` `/128`) |
+| UDP STUN-lite Probe (Secondary) | `[::]:21119` (configurable via `--udp-probe-alt` / `RC_UDP_PROBE_ALT_ADDR`; defaults to `--signal` bound IP + port+3, `"disabled"`/`"none"` to disable) | UDP | Echo-only `RCSA` probe target for client-side Cone vs Symmetric NAT classification; shares per-IP rate limiter and **never** overwrites `EphemeralStore` |
 | UDP STUN-lite Probe (Alt-IP, optional) | Unset by default (`--udp-probe-alt-ip` / `RC_UDP_PROBE_ALT_IP`, default `None`) | UDP | Optional self-hosted second public IP `RCSP`/`RCSA` probe endpoint advertised via `registered.udp_probe_alt_ip_addr` and REST endpoint/status snapshots (100% private STUN; third-party public STUN is forbidden) |
-| mTLS TCP Relay | `:21117` | TCP (`TCP_NODELAY=true`, mandatory TLS 1.3 mTLS) | Mutual-TLS authenticated full-duplex relay with `RCR1` header & SAN (`urn:rabbitcontrol:user:{uid}:device:{did}`) binding + serial revocation check |
-| Axum 0.8 REST API / Admin Web | `:21118` | HTTP/1.1 (TLS-capable via `rc-server`) | Health check, Root CA fetch, Auth/Refresh/ChangePassword/Logout, CSR device cert issue, My Devices bind/rename/unbind, plus Admin routes & Admin Web UI unless `--web-addr` / `RC_WEB_ADDR` is set |
+| mTLS TCP Relay | `[::]:21117` (dual-stack `IPV6_V6ONLY=false`; auto-falls back to `0.0.0.0:21117`) | TCP (`TCP_NODELAY=true`, mandatory TLS 1.3 mTLS) | Mutual-TLS authenticated full-duplex relay with `RCR1` header & SAN (`urn:rabbitcontrol:user:{uid}:device:{did}`) binding + serial revocation check |
+| Axum 0.8 REST API / Admin Web | `[::]:21118` (dual-stack `IPV6_V6ONLY=false`; auto-falls back to `0.0.0.0:21118`) | HTTP/1.1 (TLS-capable via `rc-server`) | Health check, Root CA fetch, Auth/Refresh/ChangePassword/Logout, CSR device cert issue, My Devices bind/rename/unbind, plus Admin routes & Admin Web UI unless `--web-addr` / `RC_WEB_ADDR` is set |
 | Split Admin Web UI / Admin REST API (optional) | `--web-addr` / `RC_WEB_ADDR` | Plain HTTP/1.1 (reverse proxy only) | When configured, serves `RC_WEB_DIR` SPA static bundle + `/api/v1/health`, `/api/v1/pki/ca`, `/api/v1/auth/{login,refresh,logout,change-password}`, `/api/v1/me`, and all admin endpoints (`/api/v1/admin/*`, `/api/v1/stats`, `/api/v1/devices*`, `/api/v1/sessions*`); `:21118` drops admin routes & SPA hosting (`ClientApiOnly`) |
 
 ---
@@ -381,7 +381,7 @@ Initiates P2P hole-punching coordination with `target_id`.
   - Otherwise, if `takeover == false`, OR if the caller is **not** a same-account owner (`!is_owner_connection`, even when `takeover == true`), the server immediately rejects with `error` (`code = "target_in_session"`) without allocating a relay token or notifying the host.
   - Only a same-account owner with `takeover == true` is permitted to forward `takeover = true` in `punch_coord` to the host. (Non-owner requests always have `takeover` sanitized to `false`.)
 - If `target_id` is offline, the server responds only to the requester with `peer_offline`.
-- If `target_id` is online and authorized, the server reads both sides' observed public UDP endpoints (`get_public_udp` and dual-stack `get_public_udp_all`) from `EphemeralStore`, allocates a one-time fallback `relay_token` in `EphemeralStore` (unless `connection_mode == "p2p_only"`), generates a per-session 128-bit `OsRng` `punch_secret` **only when both peers declared `rcp2_v2 == true`** (otherwise `None`), computes synchronized `start_after_ms` from both peers' smoothed RTT estimates (falling back to `0` when unsampled), and pushes `punch_coord` to **both** the client (`role = "client"`) and target host (`role = "host"`).
+- If `target_id` is online and authorized, the server concurrently reads both sides' observed dual-stack public UDP endpoints (`get_public_udp_all`) from `EphemeralStore`, aligns legacy singular fields (`select_legacy_public_udp_pair`: IPv4-vs-IPv4 first, then IPv6-vs-IPv6 when both have IPv6, else fallback), allocates a one-time fallback `relay_token` in `EphemeralStore` (unless `connection_mode == "p2p_only"`), generates a per-session 128-bit `OsRng` `punch_secret` **only when both peers declared `rcp2_v2 == true`** (otherwise `None`), computes synchronized `start_after_ms` from both peers' smoothed RTT estimates (falling back to `0` when unsampled), and pushes `punch_coord` to **both** the client (`role = "client"`) and target host (`role = "host"`).
 
 #### `connect_cancel` (Client -> Server -> Target Host)
 
@@ -413,6 +413,7 @@ Cancels an in-flight connection attempt (`session_id`) so the server immediately
   "peer_public_udp_addr": "198.51.100.22:60123",
   "peer_public_udp_addrs": ["[2001:db8::22]:60124", "198.51.100.22:60123"],
   "self_public_udp_addr": "203.0.113.10:51234",
+  "self_public_udp_addrs": ["[2001:db8::10]:51235", "203.0.113.10:51234"],
   "peer_nat_type": "symmetric_seq",
   "peer_nat_port_delta": 3,
   "self_nat_port_range": [10000, 20000],
@@ -431,9 +432,10 @@ Cancels an in-flight connection attempt (`session_id`) so the server immediately
 }
 ```
 
-- `peer_public_udp_addr`: legacy primary observed public UDP address of the peer (kept for backward compatibility).
+- `peer_public_udp_addr`: legacy primary observed public UDP address of the peer (kept for backward compatibility; aligned to IPv4 when both peers have IPv4, else aligned to IPv6 when both peers have IPv6).
 - `peer_public_udp_addrs` (optional array, omitted when empty): all non-expired dual-stack public UDP addresses of the peer (IPv6 + IPv4, deduplicated).
-- `self_public_udp_addr` (optional string): the recipient's own observed public UDP address (for hairpin / same-public-IP detection).
+- `self_public_udp_addr` (optional string): legacy primary observed public UDP address of the recipient (for hairpin / same-site detection).
+- `self_public_udp_addrs` (optional array, `#[serde(default)]`, omitted when empty): all non-expired dual-stack public UDP addresses of the recipient (IPv6 + IPv4, deduplicated) so dual-stack clients can perform full same-family same-site matching.
 - `peer_nat_type` / `peer_nat_port_delta` (optional): the peer's normalized NAT classification and port step hint.
 - `self_nat_port_range` / `peer_nat_port_range` (optional `[u16; 2]`): validated NAT port range hints (`[min, max]`, `1 <= min <= max <= 65535`) for the recipient and peer respectively.
 - `punch_secret` (optional string, omitted when `None`): 32-char lowercase hex encoding of a per-session 128-bit `OsRng` secret shared identically by both `client` and `host` for `RCP2 v2` HMAC-SHA256 punch authentication. Issued **only** when both `client` and `host` declared `rcp2_v2 == true` during `register`; otherwise omitted (`None`) so mixed or legacy clients fall back to 29-byte `RCP2 v1` interoperability.
@@ -908,7 +910,7 @@ Note: `total` equals `devices.len()` (page length), while `total_count` is the t
 - **Admin**: `GET / PATCH /api/v1/admin/settings` (`allow_registration`, `updated_at`), `GET / POST /api/v1/admin/users`, `PATCH / DELETE /api/v1/admin/users/{id}`, `GET /api/v1/stats`, `GET /api/v1/devices` (returns `DeviceView` including `allow_remote_assist`, `allow_remote_control`, `wol_capable`, `active_controllers`, `in_session` reflecting `!active_controllers.is_empty() || relay_in_session`, and `cpu_model`, `mac_address`, `total_memory_mb`, `os_version`, `gpu_model`), `GET / DELETE /api/v1/sessions`, `DELETE /api/v1/devices/{id}`.
 
 ### 7.3 Signaling Extensions (`:21116`) & Two-Layer Remote Control Policy
-- **TLS 1.3**: Enabled by default using server leaf cert signed by `pki_ca` (`--no-tls` opt-out for plaintext dev).
+- **TLS 1.3**: Always enforced on `--signal` using the server leaf cert signed by `pki_ca`.
 - **`Register`**: Accepts `access_token`, `device_pubkey`, `allow_remote_assist`, and `allow_remote_control`. Missing/invalid/revoked sessions return `Error` (`account_disabled`, `user_deleted`, `token_revoked`). Re-binding a device across users atomically transfers ownership (`bind_device_to_user_with_prev`), revokes the previous owner's certificates and sessions for that device, resets `allow_remote_assist = false` and `allow_remote_control` to the OS default, and preserves `effective_owner`.
 - **Two-Layer Authorization (`authorize_peer_connection`) & In-Session Takeover / Force-Disconnect**:
   1. **Layer 1 (`allow_remote_control`)**: Evaluated **unconditionally before** same-account owner bypass on both `connect_request` and `relay_alloc` (including legacy `require_auth = false` / anonymous mode). Whenever `!target.allow_remote_control`, the server immediately rejects with `Error { code: "remote_control_disabled", message: "对方未开启允许远程控制" }` — even for the same account owner — without issuing `OwnerGrantTicket`, without sending `punch_coord` / `relay_ready`, and without allocating any `relay_token`.

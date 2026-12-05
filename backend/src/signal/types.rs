@@ -319,6 +319,8 @@ pub enum SignalMsg {
         peer_public_udp_addrs: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         self_public_udp_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        self_public_udp_addrs: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_nat_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -431,10 +431,10 @@ impl SignalHub {
     ) {
         let canonical_remote = canonical_socket_addr(remote_addr);
 
-        // Rate-limit BEFORE authentication using a dedicated bounded per-IP sliding window.
+        // Rate-limit BEFORE authentication using a dedicated bounded per-IP (/32 v4, /64 v6) sliding window.
         if !check_sliding_window_rate_limit(
             &self.tcp_probe_rate_limits,
-            canonical_remote.ip(),
+            crate::net::rate_limit_ip_key(canonical_remote.ip()),
             self.config.udp_rate_limit_max,
             self.config.udp_rate_limit_window,
         ) {

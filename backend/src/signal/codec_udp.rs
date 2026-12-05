@@ -95,10 +95,12 @@ pub fn compute_punch_start_after_ms(self_rtt_ms: u32, peer_rtt_ms: u32) -> u16 {
 
 /// Select the legacy single-field `public_udp_addr` pair (`(a_addr, b_addr)`) for `PunchCoord`.
 ///
-/// When both peers have an IPv4 endpoint in `*_all`, both legacy fields (`peer_public_udp_addr`
-/// and `self_public_udp_addr`) are pinned to IPv4 so older clients receive IPv4 and
-/// `same_public_ip` can perform same-family IPv4-vs-IPv4 comparison even if IPv6 probed last.
-/// Otherwise, each side prefers IPv4 from `*_all`, falling back to `*_fallback` or `*_all.first()`.
+/// 1. When both peers have an IPv4 endpoint in `*_all`, both legacy fields (`peer_public_udp_addr`
+///    and `self_public_udp_addr`) are pinned to IPv4 so older clients receive IPv4 and
+///    `same_public_ip` can perform same-family IPv4-vs-IPv4 comparison even if IPv6 probed last.
+/// 2. Otherwise, when both peers have an IPv6 endpoint in `*_all` (e.g. dual-stack ↔ IPv6-only),
+///    both legacy fields are pinned to IPv6 so the IPv6-only peer receives a reachable address.
+/// 3. Otherwise, each side prefers IPv4 from `*_all`, falling back to `*_fallback` or `*_all.first()`.
 pub fn select_legacy_public_udp_pair(
     a_all: &[SocketAddr],
     a_fallback: Option<SocketAddr>,
@@ -108,6 +110,11 @@ pub fn select_legacy_public_udp_pair(
     let a_v4 = a_all.iter().copied().find(SocketAddr::is_ipv4);
     let b_v4 = b_all.iter().copied().find(SocketAddr::is_ipv4);
     if let (Some(a), Some(b)) = (a_v4, b_v4) {
+        return (Some(a.to_string()), Some(b.to_string()));
+    }
+    let a_v6 = a_all.iter().copied().find(SocketAddr::is_ipv6);
+    let b_v6 = b_all.iter().copied().find(SocketAddr::is_ipv6);
+    if let (Some(a), Some(b)) = (a_v6, b_v6) {
         return (Some(a.to_string()), Some(b.to_string()));
     }
     let pick = |all: &[SocketAddr], fallback: Option<SocketAddr>| -> Option<String> {

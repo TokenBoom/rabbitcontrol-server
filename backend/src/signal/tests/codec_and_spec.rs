@@ -359,15 +359,17 @@ fn legacy_json_without_p1_udp_fields_remains_compatible() {
         SignalMsg::PunchCoord {
             ref peer_public_udp_addrs,
             self_public_udp_addr: None,
+            ref self_public_udp_addrs,
             peer_nat_type: None,
             peer_nat_port_delta: None,
             ..
-        } if peer_public_udp_addrs.is_empty()
+        } if peer_public_udp_addrs.is_empty() && self_public_udp_addrs.is_empty()
     ));
 
     let serialized = serde_json::to_string(&punch).unwrap();
     assert!(!serialized.contains("peer_public_udp_addrs"));
     assert!(!serialized.contains("self_public_udp_addr"));
+    assert!(!serialized.contains("self_public_udp_addrs"));
     assert!(!serialized.contains("peer_nat_type"));
     assert!(!serialized.contains("peer_nat_port_delta"));
 }
@@ -385,9 +387,15 @@ fn select_legacy_public_udp_pair_prefers_same_family_ipv4_and_fallbacks() {
         (Some(a_v4.to_string()), Some(b_v4.to_string()))
     );
 
-    // One side dual-stack, other side IPv6-only: IPv4 preferred where present, fallback/first otherwise.
+    // One side dual-stack, other side IPv6-only: pair both legacy fields on shared IPv6.
     assert_eq!(
         select_legacy_public_udp_pair(&[a_v6, a_v4], Some(a_v6), &[b_v6], Some(b_v6)),
+        (Some(a_v6.to_string()), Some(b_v6.to_string()))
+    );
+
+    // Disjoint families (IPv4-only vs IPv6-only): each side keeps its own available family.
+    assert_eq!(
+        select_legacy_public_udp_pair(&[a_v4], Some(a_v4), &[b_v6], Some(b_v6)),
         (Some(a_v4.to_string()), Some(b_v6.to_string()))
     );
 

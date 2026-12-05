@@ -63,7 +63,7 @@ impl SignalHub {
 
     /// Bind a UDP socket on `addr` and serve UDP STUN-lite probes.
     pub async fn serve_udp_probe(self: Arc<Self>, addr: SocketAddr) -> std::io::Result<()> {
-        let socket = Arc::new(UdpSocket::bind(addr).await?);
+        let socket = Arc::new(crate::net::bind_udp_socket(addr)?);
         info!(%addr, "UDP STUN-lite probe listener started");
         self.serve_udp_probe_on_socket(socket).await
     }
@@ -173,10 +173,10 @@ impl SignalHub {
 
             let canonical_src = canonical_socket_addr(src_addr);
 
-            // Per-source-IP UDP rate limit mitigates reflection/amplification & floods.
+            // Per-source-IP (/32 IPv4, /64 IPv6) UDP rate limit mitigates reflection/amplification & floods.
             if !check_sliding_window_rate_limit(
                 &self.udp_rate_limits,
-                canonical_src.ip(),
+                crate::net::rate_limit_ip_key(canonical_src.ip()),
                 self.config.udp_rate_limit_max,
                 self.config.udp_rate_limit_window,
             ) {

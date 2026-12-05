@@ -1,5 +1,5 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -63,37 +63,143 @@ pub(super) fn share_private_ipv4_slash24(a: &[String], b: &[String]) -> bool {
     })
 }
 
+fn is_routable_public_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+    let is_this_network = o[0] == 0;
+    let is_reserved_class_e = o[0] >= 240;
+    !(v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_cgnat
+        || is_this_network
+        || is_reserved_class_e)
+}
+
+/// Extract the `/64` prefix ONLY for true Global Unicast IPv6 addresses (`2000::/3`),
+/// excluding special-purpose allocations inside `2000::/3` (Teredo `2001:0000::/32`,
+/// Benchmarking `2001:0002::/48`, ORCHID `2001:0010::/28` & `2001:0020::/28`, and
+/// 6to4 `2002::/16`). Rejects ULA (`fc00::/7`), link-local (`fe80::/10`), site-local
+/// (`fec0::/10`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), SIIT (`::ffff:0:0:0/96`),
+/// deprecated IPv4-compatible (`::/96`), loopback, unspecified, discard, and multicast.
+fn ipv6_site_slash64(ip: IpAddr) -> Option<[u16; 4]> {
+    match canonical_ip(ip) {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if (s[0] & 0xe000) != 0x2000 {
+                return None;
+            }
+            let is_teredo = s[0] == 0x2001 && s[1] == 0x0000;
+            let is_benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000;
+            let is_orchid =
+                s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020);
+            let is_6to4 = s[0] == 0x2002;
+            if is_teredo || is_benchmarking || is_orchid || is_6to4 {
+                return None;
+            }
+            Some([s[0], s[1], s[2], s[3]])
+        }
+        IpAddr::V4(_) => None,
+    }
+}
+
+/// Extract embedded IPv4 from RFC 6052 well-known NAT64/SIIT (`64:ff9b::/96`) or
+/// RFC 2765 IPv4-translated (`::ffff:0:0:0/96`) addresses.
+fn embedded_nat64_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = v6.segments();
+    if matches!(s, [0x0064, 0xff9b, 0, 0, 0, 0, _, _]) || matches!(s, [0, 0, 0, 0, 0xffff, 0, _, _])
+    {
+        let o = v6.octets();
+        Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]))
+    } else {
+        None
+    }
+}
+
 fn is_routable_public_ip(ip: IpAddr) -> bool {
     match canonical_ip(ip) {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || is_cgnat)
-        }
+        IpAddr::V4(v4) => is_routable_public_ipv4(v4),
         IpAddr::V6(v6) => {
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local())
+            ipv6_site_slash64(IpAddr::V6(v6)).is_some()
+                || embedded_nat64_ipv4(v6).is_some_and(is_routable_public_ipv4)
         }
+    }
+}
+
+fn extract_lan_ipv6_slash64(addr: &str) -> Option<[u16; 4]> {
+    let trimmed = addr.trim();
+    let ip = trimmed
+        .parse::<SocketAddr>()
+        .map(|sa| sa.ip())
+        .or_else(|_| trimmed.parse::<IpAddr>())
+        .ok()?;
+    ipv6_site_slash64(ip)
+}
+
+fn share_ipv6_slash64(
+    target_ip: Option<IpAddr>,
+    target_lan_addrs: &[String],
+    peer_ip: IpAddr,
+    peer_lan_addrs: &[String],
+) -> bool {
+    let mut target_nets: Vec<[u16; 4]> = target_lan_addrs
+        .iter()
+        .filter_map(|s| extract_lan_ipv6_slash64(s))
+        .collect();
+    if let Some(prefix) = target_ip.and_then(ipv6_site_slash64) {
+        if !target_nets.contains(&prefix) {
+            target_nets.push(prefix);
+        }
+    }
+    if target_nets.is_empty() {
+        return false;
+    }
+    if let Some(peer_prefix) = ipv6_site_slash64(peer_ip) {
+        if target_nets.contains(&peer_prefix) {
+            return true;
+        }
+    }
+    peer_lan_addrs
+        .iter()
+        .filter_map(|s| extract_lan_ipv6_slash64(s))
+        .any(|prefix| target_nets.contains(&prefix))
+}
+
+fn same_public_site(a: IpAddr, b: IpAddr) -> Option<bool> {
+    let a = canonical_ip(a);
+    let b = canonical_ip(b);
+    if !is_routable_public_ip(a) || !is_routable_public_ip(b) {
+        return None;
+    }
+    match (a, b) {
+        (IpAddr::V4(va), IpAddr::V4(vb)) => Some(va == vb),
+        (IpAddr::V6(va), IpAddr::V6(vb)) => {
+            if va == vb {
+                Some(true)
+            } else if let (Some(pa), Some(pb)) = (ipv6_site_slash64(a), ipv6_site_slash64(b)) {
+                Some(pa == pb)
+            } else {
+                Some(false)
+            }
+        }
+        // Cross-family (public IPv4 vs public IPv6) cannot prove distinct sites on its own.
+        _ => None,
     }
 }
 
 /// Score a same-account online candidate peer for Wake-on-LAN LAN relay.
 ///
 /// Priority:
-/// - `3`: same public IP AND shared RFC 1918 IPv4 `/24` private subnet
-/// - `2`: same public IP (same NAT site)
-/// - `1`: shared RFC 1918 IPv4 `/24` private subnet fallback (ONLY when `target_public_ip` is
-///   empty or at least one side is private/loopback/non-public; strictly `0` when both sides
-///   have distinct routable public IPs to avoid cross-site misrouting on `192.168.1.0/24`)
+/// - `3`: same public site (exact IPv4 or same routable IPv6 `/64`, or shared IPv6 `/64` LAN)
+///   AND shared RFC 1918 IPv4 `/24` private subnet
+/// - `2`: same public site (same IPv4 NAT or same IPv6 `/64` prefix)
+/// - `1`: shared RFC 1918 IPv4 `/24` private subnet fallback (ONLY when public site is not
+///   proven distinct — i.e., `target_public_ip` is empty, at least one side is non-public,
+///   or peers used opposite signaling address families; strictly `0` when both sides have
+///   distinct same-family routable public sites)
 /// - `0`: ineligible
 pub(super) fn score_wol_relay_candidate(
     target_public_ip_raw: &str,
@@ -107,17 +213,15 @@ pub(super) fn score_wol_relay_candidate(
         .ok()
         .map(canonical_ip);
     let peer_ip = canonical_ip(peer_remote_ip);
-    let same_public_ip = target_ip.is_some_and(|tip| tip == peer_ip);
-    let both_distinct_public_ips = target_ip.is_some_and(|tip| {
-        tip != peer_ip && is_routable_public_ip(tip) && is_routable_public_ip(peer_ip)
-    });
-
-    if both_distinct_public_ips {
+    let public_site = target_ip.and_then(|tip| same_public_site(tip, peer_ip));
+    if public_site == Some(false) {
         return 0;
     }
 
+    let same_site = public_site == Some(true)
+        || share_ipv6_slash64(target_ip, target_lan_addrs, peer_ip, peer_lan_addrs);
     let same_lan_subnet = share_private_ipv4_slash24(peer_lan_addrs, target_lan_addrs);
-    match (same_public_ip, same_lan_subnet) {
+    match (same_site, same_lan_subnet) {
         (true, true) => 3,
         (true, false) => 2,
         (false, true) => 1,

@@ -39,11 +39,11 @@ rabbitcontrol-server/
 |---|---|---|---|
 | `DATABASE_URL` / `RC_DATABASE_URL` | `--database-url` | 必填 | PostgreSQL 连接串（优先 `DATABASE_URL`） |
 | `REDIS_URL` / `RC_REDIS_URL` | `--redis-url` | 空（内存回退） | 可选 Redis 连接串（启用分布式缓存与吊销同步） |
-| `RC_HTTP_ADDR` | `--http` | `0.0.0.0:21118` | Admin/Auth/PKI REST API 与 Web UI 监听地址（设置 `RC_WEB_ADDR` 时仅保留客户端 API） |
+| `RC_HTTP_ADDR` | `--http` | `[::]:21118`（双栈，纯 IPv4 自动回退 `0.0.0.0:21118`） | Admin/Auth/PKI REST API 与 Web UI 监听地址（设置 `RC_WEB_ADDR` 时仅保留客户端 API） |
 | `RC_WEB_ADDR` | `--web-addr` | 空（合设于 `:21118`） | 可选独立明文 HTTP 监听地址（如 `127.0.0.1:21119` 或容器内 `0.0.0.0:21119`），专供 Nginx TLS 反代托管管理后台与 Admin API |
-| `RC_SIGNAL_ADDR` | `--signal` | `0.0.0.0:21116` | TLS 1.3 信令与 UDP 探测监听地址 |
-| `RC_UDP_PROBE_ALT_ADDR` | `--udp-probe-alt` | 同 `--signal` IP、端口 `signal+3`（即 `0.0.0.0:21119`） | 第二 UDP STUN-lite 回显端口（仅回复 `RCSA`，不覆写主端点；支持 `disabled` / `none` 关闭） |
-| `RC_RELAY_ADDR` | `--relay` | `0.0.0.0:21117` | 强制 TLS 1.3 mTLS 中继监听地址 |
+| `RC_SIGNAL_ADDR` | `--signal` | `[::]:21116`（双栈，纯 IPv4 自动回退 `0.0.0.0:21116`） | TLS 1.3 信令与 UDP 探测监听地址 |
+| `RC_UDP_PROBE_ALT_ADDR` | `--udp-probe-alt` | 同 `--signal` 实际绑定 IP、端口 `signal+3`（即 `[::]:21119`） | 第二 UDP STUN-lite 回显端口（仅回复 `RCSA`，不覆写主端点；支持 `disabled` / `none` 关闭） |
+| `RC_RELAY_ADDR` | `--relay` | `[::]:21117`（双栈，纯 IPv4 自动回退 `0.0.0.0:21117`） | 强制 TLS 1.3 mTLS 中继监听地址 |
 | `RC_LISTEN_BACKLOG` | `--listen-backlog` | `4096` | 所有 TCP 监听器的内核全连接队列上限（需 `>= 1`） |
 | `RC_PUBLIC_HOST` | `--public-host` | 自动回退 | 下发给客户端的公网主机名或 IP（并写入服务端 TLS 证书 SAN） |
 | `RC_TLS_SAN` | `--tls-san` | 空 | 额外证书 SAN（逗号分隔 DNS 或 IP） |

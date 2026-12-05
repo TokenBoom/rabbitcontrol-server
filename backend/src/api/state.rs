@@ -20,7 +20,7 @@ use crate::ephemeral::{EphemeralStore, SettingsCache};
 use crate::generated::error_codes::wire as err_code;
 use crate::pki::PkiAuthority;
 use crate::relay::RelayServer;
-use crate::signal::{canonical_ip, SignalHub};
+use crate::signal::SignalHub;
 use crate::store::{AuthStore, DeviceStore, StoreError, UserRecord};
 
 pub const MAX_REGISTER_BODY_BYTES: usize = 8 * 1024;
@@ -121,7 +121,7 @@ impl AuthRateLimiter {
         };
         Self::check_bucket(
             &self.by_ip,
-            canonical_ip(ip).to_string(),
+            crate::net::rate_limit_ip_key(ip).to_string(),
             self.max_per_ip,
             self.window,
         )

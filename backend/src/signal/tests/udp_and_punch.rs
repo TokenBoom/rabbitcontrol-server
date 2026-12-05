@@ -985,6 +985,7 @@ async fn rcsp_v2_ipv4_then_ipv6_keeps_legacy_punch_coord_ipv4_while_preserving_d
             peer_public_udp_addr,
             peer_public_udp_addrs,
             self_public_udp_addr,
+            self_public_udp_addrs,
             ..
         } => {
             assert_eq!(
@@ -995,6 +996,7 @@ async fn rcsp_v2_ipv4_then_ipv6_keeps_legacy_punch_coord_ipv4_while_preserving_d
                 self_public_udp_addr.as_deref(),
                 Some(peer_b_v4_addr.to_string().as_str())
             );
+            assert_eq!(self_public_udp_addrs, vec![peer_b_v4_addr.to_string()]);
             assert!(
                 peer_public_udp_addrs.contains(&peer_a_v6_addr.to_string())
                     && peer_public_udp_addrs.contains(&peer_a_v4_addr.to_string()),
@@ -1010,6 +1012,7 @@ async fn rcsp_v2_ipv4_then_ipv6_keeps_legacy_punch_coord_ipv4_while_preserving_d
             peer_public_udp_addr,
             peer_public_udp_addrs,
             self_public_udp_addr,
+            self_public_udp_addrs,
             ..
         } => {
             assert_eq!(
@@ -1021,6 +1024,12 @@ async fn rcsp_v2_ipv4_then_ipv6_keeps_legacy_punch_coord_ipv4_while_preserving_d
                 Some(peer_a_v4_addr.to_string().as_str())
             );
             assert_eq!(peer_public_udp_addrs, vec![peer_b_v4_addr.to_string()]);
+            assert!(
+                self_public_udp_addrs.contains(&peer_a_v6_addr.to_string())
+                    && self_public_udp_addrs.contains(&peer_a_v4_addr.to_string()),
+                "expected both IPv6 and IPv4 self endpoints for Peer A, got {self_public_udp_addrs:?}"
+            );
+            assert_eq!(self_public_udp_addrs.len(), 2);
         }
         other => panic!("expected PunchCoord for Peer A, got {other:?}"),
     }

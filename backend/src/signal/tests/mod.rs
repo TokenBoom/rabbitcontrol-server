@@ -22,6 +22,7 @@ mod takeover;
 mod tcp_punch;
 mod udp_and_punch;
 mod wol;
+mod wol_scoring;
 
 async fn accept_and_spawn_one(
     hub: Arc<SignalHub>,

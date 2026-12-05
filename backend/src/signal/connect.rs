@@ -491,34 +491,22 @@ impl SignalHub {
             return;
         };
 
-        let client_udp_fallback = self
-            .ephemeral
-            .get_public_udp(device_id)
-            .await
-            .ok()
-            .flatten();
-        let client_udp_all_addrs = self
-            .ephemeral
-            .get_public_udp_all(device_id)
-            .await
-            .unwrap_or_default();
-        let host_udp_fallback = self
-            .ephemeral
-            .get_public_udp(&target_norm)
-            .await
-            .ok()
-            .flatten();
-        let host_udp_all_addrs = self
-            .ephemeral
-            .get_public_udp_all(&target_norm)
-            .await
-            .unwrap_or_default();
-        let (client_udp, host_udp) = select_legacy_public_udp_pair(
-            &client_udp_all_addrs,
-            client_udp_fallback,
-            &host_udp_all_addrs,
-            host_udp_fallback,
+        let (client_udp_all_addrs, host_udp_all_addrs) = tokio::join!(
+            async {
+                self.ephemeral
+                    .get_public_udp_all(device_id)
+                    .await
+                    .unwrap_or_default()
+            },
+            async {
+                self.ephemeral
+                    .get_public_udp_all(&target_norm)
+                    .await
+                    .unwrap_or_default()
+            },
         );
+        let (client_udp, host_udp) =
+            select_legacy_public_udp_pair(&client_udp_all_addrs, None, &host_udp_all_addrs, None);
         let client_udp_all: Vec<String> = client_udp_all_addrs
             .into_iter()
             .map(|a| a.to_string())
@@ -551,8 +539,9 @@ impl SignalHub {
             role: "client".into(),
             peer_id: target_norm.clone(),
             peer_public_udp_addr: host_udp.clone(),
-            peer_public_udp_addrs: host_udp_all,
+            peer_public_udp_addrs: host_udp_all.clone(),
             self_public_udp_addr: client_udp.clone(),
+            self_public_udp_addrs: client_udp_all.clone(),
             peer_nat_type: host_nat_type,
             peer_nat_port_delta: host_nat_port_delta,
             self_nat_port_range: client_nat_port_range,
@@ -577,6 +566,7 @@ impl SignalHub {
             peer_public_udp_addr: client_udp,
             peer_public_udp_addrs: client_udp_all,
             self_public_udp_addr: host_udp,
+            self_public_udp_addrs: host_udp_all,
             peer_nat_type: client_nat_type,
             peer_nat_port_delta: client_nat_port_delta,
             self_nat_port_range: host_nat_port_range,

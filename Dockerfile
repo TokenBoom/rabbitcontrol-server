@@ -34,10 +34,7 @@ WORKDIR /app
 COPY --from=backend-builder /src/backend/target/release/rc-server /usr/local/bin/rc-server
 COPY --from=web-builder /src/web/dist /app/web
 
-ENV RC_HTTP_ADDR=0.0.0.0:21118 \
-    RC_SIGNAL_ADDR=0.0.0.0:21116 \
-    RC_RELAY_ADDR=0.0.0.0:21117 \
-    RC_WEB_DIR=/app/web \
+ENV RC_WEB_DIR=/app/web \
     RUST_LOG=info,rc_server=info,tower_http=info
 
 EXPOSE 21116/tcp 21116/udp 21117/tcp 21118/tcp 21119/tcp 21119/udp
@@ -45,6 +42,6 @@ EXPOSE 21116/tcp 21116/udp 21117/tcp 21118/tcp 21119/tcp 21119/udp
 USER rcserver
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD sh -ec 'addr="${RC_HTTP_ADDR:-0.0.0.0:21118}"; port="${addr##*:}"; case "$(printf "%s" "${RC_PLAIN_HTTP:-false}" | tr "[:upper:]" "[:lower:]")" in 1|true|yes|on) scheme=http ;; *) scheme=https ;; esac; curl -kfsS "${scheme}://127.0.0.1:${port}/api/v1/health" >/dev/null'
+    CMD sh -ec 'addr="${RC_HTTP_ADDR:-[::]:21118}"; port="${addr##*:}"; case "$(printf "%s" "${RC_PLAIN_HTTP:-false}" | tr "[:upper:]" "[:lower:]")" in 1|true|yes|on) scheme=http ;; *) scheme=https ;; esac; curl -kfsS "${scheme}://127.0.0.1:${port}/api/v1/health" >/dev/null || curl -kfsS "${scheme}://[::1]:${port}/api/v1/health" >/dev/null'
 
 ENTRYPOINT ["/usr/local/bin/rc-server"]

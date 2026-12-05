@@ -129,13 +129,24 @@ pub trait EphemeralStore: Send + Sync {
     async fn health_check(&self) -> Result<(), EphemeralError>;
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct PublicUdpSlot {
+    v4: Option<(SocketAddr, Instant)>,
+    v6: Option<(SocketAddr, Instant)>,
+    latest_is_v4: bool,
+}
+
+impl PublicUdpSlot {
+    fn is_all_expired(&self, now: Instant) -> bool {
+        self.v4.is_none_or(|(_, exp)| exp <= now) && self.v6.is_none_or(|(_, exp)| exp <= now)
+    }
+}
+
 /// Default zero-dependency in-memory `EphemeralStore` backed by `DashMap` with TTL expiry.
 #[derive(Debug)]
 pub struct MemoryEphemeralStore {
     online: DashMap<String, Instant>,
-    public_udp: DashMap<String, (SocketAddr, Instant)>,
-    public_udp_v4: DashMap<String, (SocketAddr, Instant)>,
-    public_udp_v6: DashMap<String, (SocketAddr, Instant)>,
+    public_udp: DashMap<String, PublicUdpSlot>,
     relay_tokens: DashMap<String, (RelayTokenRecord, Instant)>,
     allow_registration: Mutex<Option<(bool, Instant)>>,
     revoked_certs: DashMap<String, Instant>,
@@ -158,8 +169,6 @@ impl MemoryEphemeralStore {
         Self {
             online: DashMap::new(),
             public_udp: DashMap::new(),
-            public_udp_v4: DashMap::new(),
-            public_udp_v6: DashMap::new(),
             relay_tokens: DashMap::new(),
             allow_registration: Mutex::new(None),
             revoked_certs: DashMap::new(),
@@ -187,9 +196,15 @@ impl MemoryEphemeralStore {
     pub fn cleanup_expired(&self) {
         let now = Instant::now();
         self.online.retain(|_, exp| *exp > now);
-        self.public_udp.retain(|_, (_, exp)| *exp > now);
-        self.public_udp_v4.retain(|_, (_, exp)| *exp > now);
-        self.public_udp_v6.retain(|_, (_, exp)| *exp > now);
+        self.public_udp.retain(|_, slot| {
+            if slot.v4.is_some_and(|(_, exp)| exp <= now) {
+                slot.v4 = None;
+            }
+            if slot.v6.is_some_and(|(_, exp)| exp <= now) {
+                slot.v6 = None;
+            }
+            slot.v4.is_some() || slot.v6.is_some()
+        });
         self.relay_tokens.retain(|_, (_, exp)| *exp > now);
         self.revoked_certs.retain(|_, exp| *exp > now);
         let mut reg = self
@@ -320,74 +335,102 @@ impl EphemeralStore for MemoryEphemeralStore {
         addr: SocketAddr,
         ttl: Duration,
     ) -> Result<(), EphemeralError> {
+        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
         let Some(expires_at) = Self::compute_expiry(ttl)? else {
-            self.public_udp.remove(device_id);
-            if addr.is_ipv4() {
-                self.public_udp_v4.remove(device_id);
-            } else {
-                self.public_udp_v6.remove(device_id);
+            let mut should_remove = false;
+            if let Some(mut slot) = self.public_udp.get_mut(device_id) {
+                if addr.is_ipv4() {
+                    slot.v4 = None;
+                    slot.latest_is_v4 = false;
+                } else {
+                    slot.v6 = None;
+                    slot.latest_is_v4 = true;
+                }
+                should_remove = slot.v4.is_none() && slot.v6.is_none();
+            }
+            if should_remove {
+                self.public_udp
+                    .remove_if(device_id, |_, slot| slot.v4.is_none() && slot.v6.is_none());
             }
             return Ok(());
         };
         self.public_udp
-            .insert(device_id.to_string(), (addr, expires_at));
-        if addr.is_ipv4() {
-            self.public_udp_v4
-                .insert(device_id.to_string(), (addr, expires_at));
-        } else {
-            self.public_udp_v6
-                .insert(device_id.to_string(), (addr, expires_at));
-        }
+            .entry(device_id.to_string())
+            .and_modify(|slot| {
+                if addr.is_ipv4() {
+                    slot.v4 = Some((addr, expires_at));
+                    slot.latest_is_v4 = true;
+                } else {
+                    slot.v6 = Some((addr, expires_at));
+                    slot.latest_is_v4 = false;
+                }
+            })
+            .or_insert_with(|| {
+                if addr.is_ipv4() {
+                    PublicUdpSlot {
+                        v4: Some((addr, expires_at)),
+                        v6: None,
+                        latest_is_v4: true,
+                    }
+                } else {
+                    PublicUdpSlot {
+                        v4: None,
+                        v6: Some((addr, expires_at)),
+                        latest_is_v4: false,
+                    }
+                }
+            });
         Ok(())
     }
 
     async fn get_public_udp(&self, device_id: &str) -> Result<Option<SocketAddr>, EphemeralError> {
         let now = Instant::now();
-        let expired = match self.public_udp.get(device_id) {
-            Some(entry) if entry.value().1 > now => return Ok(Some(entry.value().0)),
-            Some(_) => true,
-            None => false,
+        let (result, all_expired) = match self.public_udp.get(device_id) {
+            Some(entry) => {
+                let slot = *entry.value();
+                let live_v4 = slot.v4.filter(|(_, exp)| *exp > now).map(|(a, _)| a);
+                let live_v6 = slot.v6.filter(|(_, exp)| *exp > now).map(|(a, _)| a);
+                let picked = if slot.latest_is_v4 {
+                    live_v4.or(live_v6)
+                } else {
+                    live_v6.or(live_v4)
+                };
+                (picked, live_v4.is_none() && live_v6.is_none())
+            }
+            None => (None, false),
         };
-        if expired {
+        if all_expired {
             self.public_udp
-                .remove_if(device_id, |_, (_, exp)| *exp <= now);
+                .remove_if(device_id, |_, slot| slot.is_all_expired(now));
         }
-        Ok(None)
+        Ok(result)
     }
 
     async fn get_public_udp_all(&self, device_id: &str) -> Result<Vec<SocketAddr>, EphemeralError> {
         let now = Instant::now();
-        let mut addrs = Vec::with_capacity(2);
-
-        let v6_expired = match self.public_udp_v6.get(device_id) {
-            Some(entry) if entry.value().1 > now => {
-                addrs.push(entry.value().0);
-                false
-            }
-            Some(_) => true,
-            None => false,
-        };
-        if v6_expired {
-            self.public_udp_v6
-                .remove_if(device_id, |_, (_, exp)| *exp <= now);
-        }
-
-        let v4_expired = match self.public_udp_v4.get(device_id) {
-            Some(entry) if entry.value().1 > now => {
-                let addr = entry.value().0;
-                if !addrs.contains(&addr) {
-                    addrs.push(addr);
+        let (addrs, all_expired) = match self.public_udp.get(device_id) {
+            Some(entry) => {
+                let slot = *entry.value();
+                let mut out = Vec::with_capacity(2);
+                if let Some((v6, exp)) = slot.v6 {
+                    if exp > now {
+                        out.push(v6);
+                    }
                 }
-                false
+                if let Some((v4, exp)) = slot.v4 {
+                    if exp > now && !out.contains(&v4) {
+                        out.push(v4);
+                    }
+                }
+                let empty = out.is_empty();
+                (out, empty)
             }
-            Some(_) => true,
-            None => false,
+            None => (Vec::new(), false),
         };
-        if v4_expired {
-            self.public_udp_v4
-                .remove_if(device_id, |_, (_, exp)| *exp <= now);
+        if all_expired {
+            self.public_udp
+                .remove_if(device_id, |_, slot| slot.is_all_expired(now));
         }
-
         Ok(addrs)
     }
 
@@ -655,6 +698,7 @@ impl EphemeralStore for RedisEphemeralStore {
         addr: SocketAddr,
         ttl: Duration,
     ) -> Result<(), EphemeralError> {
+        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
         let mut conn = self.conn.clone();
         let key = format!("{REDIS_UDP_PREFIX}{device_id}");
         let family_key = if addr.is_ipv4() {
@@ -663,15 +707,25 @@ impl EphemeralStore for RedisEphemeralStore {
             format!("{REDIS_UDP6_PREFIX}{device_id}")
         };
         let Some(ttl_ms) = Self::ttl_millis(ttl)? else {
-            let mut pipe = redis::pipe();
-            pipe.atomic()
-                .cmd("DEL")
-                .arg(&key)
-                .ignore()
-                .cmd("DEL")
-                .arg(&family_key)
-                .ignore();
-            let _: () = pipe.query_async(&mut conn).await?;
+            const DELETE_UDP_FAMILY_SCRIPT: &str = r#"
+                redis.call('DEL', KEYS[2])
+                local cur = redis.call('GET', KEYS[1])
+                if cur then
+                    local cur_is_v6 = (string.sub(cur, 1, 1) == '[') and (string.find(string.lower(cur), '^%[::ffff:') == nil)
+                    local del_is_v6 = (ARGV[1] == 'v6')
+                    if cur_is_v6 == del_is_v6 then
+                        redis.call('DEL', KEYS[1])
+                    end
+                end
+                return 1
+            "#;
+            let family_tag = if addr.is_ipv4() { "v4" } else { "v6" };
+            let _: i32 = redis::Script::new(DELETE_UDP_FAMILY_SCRIPT)
+                .key(&key)
+                .key(&family_key)
+                .arg(family_tag)
+                .invoke_async(&mut conn)
+                .await?;
             return Ok(());
         };
         let addr_str = addr.to_string();
@@ -695,17 +749,22 @@ impl EphemeralStore for RedisEphemeralStore {
 
     async fn get_public_udp(&self, device_id: &str) -> Result<Option<SocketAddr>, EphemeralError> {
         let mut conn = self.conn.clone();
-        let key = format!("{REDIS_UDP_PREFIX}{device_id}");
-        let val: Option<String> = conn.get(key).await?;
-        match val {
-            Some(raw) => {
-                let addr = raw
-                    .parse::<SocketAddr>()
-                    .map_err(|_| EphemeralError::InvalidAddress(raw))?;
-                Ok(Some(addr))
-            }
-            None => Ok(None),
+        let key_compat = format!("{REDIS_UDP_PREFIX}{device_id}");
+        let key4 = format!("{REDIS_UDP4_PREFIX}{device_id}");
+        let key6 = format!("{REDIS_UDP6_PREFIX}{device_id}");
+        let vals: Vec<Option<String>> = redis::cmd("MGET")
+            .arg(&key_compat)
+            .arg(&key4)
+            .arg(&key6)
+            .query_async(&mut conn)
+            .await?;
+        if let Some(raw) = vals.into_iter().flatten().next() {
+            let addr = raw
+                .parse::<SocketAddr>()
+                .map_err(|_| EphemeralError::InvalidAddress(raw))?;
+            return Ok(Some(SocketAddr::new(addr.ip().to_canonical(), addr.port())));
         }
+        Ok(None)
     }
 
     async fn get_public_udp_all(&self, device_id: &str) -> Result<Vec<SocketAddr>, EphemeralError> {
@@ -719,14 +778,27 @@ impl EphemeralStore for RedisEphemeralStore {
             .arg(&key_compat)
             .query_async(&mut conn)
             .await?;
-        let mut addrs = Vec::with_capacity(2);
+        let mut v6_opt: Option<SocketAddr> = None;
+        let mut v4_opt: Option<SocketAddr> = None;
         for raw in vals.into_iter().flatten() {
-            let addr = raw
+            let parsed = raw
                 .parse::<SocketAddr>()
                 .map_err(|_| EphemeralError::InvalidAddress(raw))?;
-            if !addrs.contains(&addr) {
-                addrs.push(addr);
+            let canon = SocketAddr::new(parsed.ip().to_canonical(), parsed.port());
+            if canon.is_ipv6() {
+                if v6_opt.is_none() {
+                    v6_opt = Some(canon);
+                }
+            } else if v4_opt.is_none() {
+                v4_opt = Some(canon);
             }
+        }
+        let mut addrs = Vec::with_capacity(2);
+        if let Some(v6) = v6_opt {
+            addrs.push(v6);
+        }
+        if let Some(v4) = v4_opt {
+            addrs.push(v4);
         }
         Ok(addrs)
     }
@@ -976,312 +1048,5 @@ impl SettingsCache {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::store::MemoryDeviceStore;
-
-    #[tokio::test]
-    async fn memory_ephemeral_online_udp_and_token_ttl_expiry() {
-        let store = MemoryEphemeralStore::new();
-        assert_eq!(store.backend_name(), "memory");
-        store.health_check().await.unwrap();
-
-        // Online set + read + expiry.
-        store
-            .set_online("111222333", Duration::from_millis(60))
-            .await
-            .unwrap();
-        store
-            .set_online("444555666", Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert!(store.is_online("111222333").await.unwrap());
-        assert_eq!(
-            store.online_ids().await.unwrap(),
-            vec!["111222333".to_string(), "444555666".to_string()]
-        );
-
-        // Public UDP set + read + expiry.
-        let addr: SocketAddr = "203.0.113.9:51234".parse().unwrap();
-        store
-            .set_public_udp("111222333", addr, Duration::from_millis(60))
-            .await
-            .unwrap();
-        assert_eq!(store.get_public_udp("111222333").await.unwrap(), Some(addr));
-
-        // Relay token: one-time take semantics.
-        let tok_rec = RelayTokenRecord {
-            session_id: "sess-1".into(),
-            host_id: "111222333".into(),
-            client_id: "444555666".into(),
-        };
-        store
-            .put_relay_token("tok-once", tok_rec.clone(), Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert_eq!(
-            store.take_relay_token("tok-once").await.unwrap(),
-            Some(tok_rec.clone())
-        );
-        // Second take must return None!
-        assert_eq!(store.take_relay_token("tok-once").await.unwrap(), None);
-
-        // Relay token TTL expiry.
-        store
-            .put_relay_token("tok-exp", tok_rec, Duration::from_millis(60))
-            .await
-            .unwrap();
-
-        tokio::time::sleep(Duration::from_millis(90)).await;
-
-        assert!(!store.is_online("111222333").await.unwrap());
-        assert!(store.is_online("444555666").await.unwrap());
-        assert_eq!(
-            store.online_ids().await.unwrap(),
-            vec!["444555666".to_string()]
-        );
-        assert_eq!(store.get_public_udp("111222333").await.unwrap(), None);
-        assert_eq!(store.take_relay_token("tok-exp").await.unwrap(), None);
-
-        store.remove_online("444555666").await.unwrap();
-        assert!(!store.is_online("444555666").await.unwrap());
-        store.cleanup_expired();
-        assert_eq!(store.active_token_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn h6_memory_relay_token_cap_enforced_and_expired_reclaimed() {
-        let store = MemoryEphemeralStore::with_max_relay_tokens(2);
-        let rec = RelayTokenRecord {
-            session_id: "s1".into(),
-            host_id: "111111111".into(),
-            client_id: "222222222".into(),
-        };
-
-        store
-            .put_relay_token("tok-1", rec.clone(), Duration::from_millis(40))
-            .await
-            .unwrap();
-        store
-            .put_relay_token("tok-2", rec.clone(), Duration::from_secs(5))
-            .await
-            .unwrap();
-
-        // Third distinct active token must be rejected when cap is reached.
-        let err = store
-            .put_relay_token("tok-3", rec.clone(), Duration::from_secs(5))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, EphemeralError::RelayTokenCapacityExceeded(2)));
-        assert_eq!(store.active_relay_token_count().await.unwrap(), Some(2));
-
-        // Wait for tok-1 to expire; put_relay_token must reclaim expired slots.
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        store
-            .put_relay_token("tok-3", rec.clone(), Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert_eq!(store.active_token_count(), 2);
-
-        // Taking a token frees a slot immediately.
-        assert!(store.take_relay_token("tok-2").await.unwrap().is_some());
-        store
-            .put_relay_token("tok-4", rec, Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert_eq!(store.active_token_count(), 2);
-    }
-
-    #[tokio::test]
-    async fn l3_millisecond_ttl_zero_deletes_and_overflow_safe() {
-        let store = MemoryEphemeralStore::new();
-        let addr: SocketAddr = "203.0.113.10:50000".parse().unwrap();
-        let rec = RelayTokenRecord {
-            session_id: "sess-l3".into(),
-            host_id: "111222333".into(),
-            client_id: "444555666".into(),
-        };
-
-        // Zero TTL deletes existing entries immediately and does not store new ones.
-        store
-            .set_online("111222333", Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert!(store.is_online("111222333").await.unwrap());
-        store.set_online("111222333", Duration::ZERO).await.unwrap();
-        assert!(!store.is_online("111222333").await.unwrap());
-
-        store
-            .set_public_udp("111222333", addr, Duration::from_secs(5))
-            .await
-            .unwrap();
-        store
-            .set_public_udp("111222333", addr, Duration::ZERO)
-            .await
-            .unwrap();
-        assert_eq!(store.get_public_udp("111222333").await.unwrap(), None);
-
-        store
-            .put_relay_token("tok-zero", rec.clone(), Duration::from_secs(5))
-            .await
-            .unwrap();
-        store
-            .put_relay_token("tok-zero", rec.clone(), Duration::ZERO)
-            .await
-            .unwrap();
-        assert_eq!(store.take_relay_token("tok-zero").await.unwrap(), None);
-
-        // Overflowing Duration::MAX must return Err(InvalidTtl) instead of panicking.
-        assert!(matches!(
-            store.set_online("111222333", Duration::MAX).await,
-            Err(EphemeralError::InvalidTtl(_))
-        ));
-        assert!(matches!(
-            store.set_public_udp("111222333", addr, Duration::MAX).await,
-            Err(EphemeralError::InvalidTtl(_))
-        ));
-        assert!(matches!(
-            store.put_relay_token("tok-max", rec, Duration::MAX).await,
-            Err(EphemeralError::InvalidTtl(_))
-        ));
-
-        // Verify Redis millisecond TTL conversion helper (L3).
-        assert_eq!(
-            RedisEphemeralStore::ttl_millis(Duration::ZERO).unwrap(),
-            None
-        );
-        assert_eq!(
-            RedisEphemeralStore::ttl_millis(Duration::from_nanos(500)).unwrap(),
-            Some(1)
-        );
-        assert_eq!(
-            RedisEphemeralStore::ttl_millis(Duration::from_millis(250)).unwrap(),
-            Some(250)
-        );
-        assert!(matches!(
-            RedisEphemeralStore::ttl_millis(Duration::MAX),
-            Err(EphemeralError::InvalidTtl(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn l4_cleanup_task_clamps_zero_interval_and_exits_on_drop_or_shutdown() {
-        // 1. Duration::ZERO must not panic (clamped to 1ms), and dropping Arc stops the task.
-        let store = Arc::new(MemoryEphemeralStore::new());
-        store
-            .set_online("111222333", Duration::from_millis(10))
-            .await
-            .unwrap();
-        let handle = store.spawn_cleanup_task(Duration::ZERO);
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(!store.is_online("111222333").await.unwrap());
-
-        drop(store);
-        tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .expect("cleanup task must exit after Arc<MemoryEphemeralStore> is dropped")
-            .unwrap();
-
-        // 2. Shutdown signal stops spawn_cleanup_task_with_shutdown even while Arc is still alive.
-        let store2 = Arc::new(MemoryEphemeralStore::new());
-        let (tx, rx) = watch::channel(false);
-        let handle2 = store2.spawn_cleanup_task_with_shutdown(Duration::from_secs(60), rx);
-        tx.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), handle2)
-            .await
-            .expect("cleanup task must exit promptly on shutdown signal")
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn settings_cache_and_cert_revocation_cache_work() {
-        let persistent = Arc::new(MemoryDeviceStore::new());
-        let ephemeral = Arc::new(MemoryEphemeralStore::new());
-        let cache = SettingsCache::with_ttl(
-            persistent.clone(),
-            ephemeral.clone(),
-            Duration::from_millis(40),
-        );
-
-        // Cache miss reads from persistent store (seeded true) and backfills ephemeral cache.
-        assert_eq!(ephemeral.get_allow_registration().await.unwrap(), None);
-        assert!(cache.get_allow_registration().await.unwrap());
-        assert_eq!(
-            ephemeral.get_allow_registration().await.unwrap(),
-            Some(true)
-        );
-
-        // Admin updates via cache -> updates both PG/memory store and ephemeral cache immediately.
-        cache.set_allow_registration(false, None).await.unwrap();
-        assert!(!persistent.get_allow_registration().await.unwrap());
-        assert_eq!(
-            ephemeral.get_allow_registration().await.unwrap(),
-            Some(false)
-        );
-        assert!(!cache.get_allow_registration().await.unwrap());
-
-        //Wait for TTL expiry -> ephemeral returns None, next read falls back to persistent store and backfills.
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(ephemeral.get_allow_registration().await.unwrap(), None);
-        assert!(!cache.get_allow_registration().await.unwrap());
-        assert_eq!(
-            ephemeral.get_allow_registration().await.unwrap(),
-            Some(false)
-        );
-
-        // Cert revocation TTL cache.
-        ephemeral
-            .revoke_cert_serial("ABCD1234", Duration::from_millis(40))
-            .await
-            .unwrap();
-        assert!(ephemeral.is_cert_revoked("abcd1234").await.unwrap());
-        assert!(!ephemeral.is_cert_revoked("deadbeef").await.unwrap());
-
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(!ephemeral.is_cert_revoked("ABCD1234").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn memory_dual_stack_public_udp_v4_v6_and_expiry() {
-        let store = MemoryEphemeralStore::new();
-        let v4: SocketAddr = "203.0.113.10:51234".parse().unwrap();
-        let v6: SocketAddr = "[2001:db8::10]:51235".parse().unwrap();
-
-        // Store v6 then v4 with different TTLs so v4 expires first.
-        store
-            .set_public_udp("111222333", v6, Duration::from_secs(5))
-            .await
-            .unwrap();
-        store
-            .set_public_udp("111222333", v4, Duration::from_millis(45))
-            .await
-            .unwrap();
-
-        // Legacy get_public_udp returns most recently updated endpoint; get_public_udp_all returns [v6, v4].
-        assert_eq!(store.get_public_udp("111222333").await.unwrap(), Some(v4));
-        assert_eq!(
-            store.get_public_udp_all("111222333").await.unwrap(),
-            vec![v6, v4]
-        );
-
-        // Wait for v4 to expire while v6 remains valid; cleanup_expired purges expired v4 only.
-        tokio::time::sleep(Duration::from_millis(70)).await;
-        store.cleanup_expired();
-        assert_eq!(store.get_public_udp("111222333").await.unwrap(), None);
-        assert_eq!(
-            store.get_public_udp_all("111222333").await.unwrap(),
-            vec![v6]
-        );
-
-        // Zero TTL on v6 removes it from get_public_udp_all.
-        store
-            .set_public_udp("111222333", v6, Duration::ZERO)
-            .await
-            .unwrap();
-        assert!(store
-            .get_public_udp_all("111222333")
-            .await
-            .unwrap()
-            .is_empty());
-    }
-}
+#[path = "ephemeral_tests.rs"]
+mod tests;
