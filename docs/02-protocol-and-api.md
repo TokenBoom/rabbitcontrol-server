@@ -978,3 +978,32 @@ Note: `total` equals `devices.len()` (page length), while `total_count` is the t
   - TCP signaling (`:21116`) preserves `{"type": "error", "code": "<wire_snake_case>", "message": "<detail>"}` and `{"type": "kicked", "reason": "<wire_snake_case>"}`.
 - **No spelling drift**: `backend/src/api.rs` and `backend/src/signal.rs` emit wire codes exclusively via `crate::generated::error_codes::wire::*` constants, guarded by unit tests asserting every emitted REST and signaling code exists in `WIRE_ALIAS_MAP` and resolves through `canonical_for_wire`.
 - **Canonical normalization on clients & Admin Web**: Clients and Admin Web (`web/src/utils/errorDisplay.ts`) normalize incoming `snake_case` wire aliases (including client-side codes such as `network_error` and `auth_superseded`, and in-session/takeover codes `target_in_session` → `signal.target_in_session` and `session_preempted` / `preempted` → `session.preempted`; currently `118` canonical codes / `130` wire aliases in `TokenBoom/rabbitcontrol-spec`) to canonical dot-separated codes (e.g. `invalid_credentials` → `auth.invalid_credentials`, `target_in_session` → `signal.target_in_session`, `session_preempted` → `session.preempted`, `network_error` → `network.unreachable`, `auth_superseded` → `auth.superseded`) to render structured localized Chinese titles, messages, and remediation suggestions instead of raw English server details.
+
+---
+
+## 9. Stream A End-to-End Display Control Extension: `codec_choice_v1`
+
+> **Transport scope**: Carried exclusively end-to-end inside reliable Stream A (`DisplayControlMsg` JSON frames, `≤ 256 KiB`) between Host and Controller (`rabbitcontrol-core` `rc-client-core::display_ctrl`). **Zero server runtime, database, relay, or Admin Web changes are required.**
+
+### 9.1 Backward-Compatibility & Negotiation Handshake
+- Legacy `Capabilities.supported_codecs`, `Capabilities.codec`, `Capabilities.supports_ext_codec_flags`, and `ClientMediaCaps.decode_caps` remain untouched for `v0.2.79` / `v0.2.80` interoperability.
+- Both `Capabilities` and `ClientMediaCaps` carry an optional additive field `codec_choice_v1` (omitted when absent; deserialized via an `Eq` tri-state `Absent | Valid(...) | Invalid` so malformed extensions never break base message decoding and never silently fall back to legacy handlers once v1 is active).
+- **4-step activation boundary** (per connection / `Resumed` / `Detached` takeover):
+  1. **Host Proposal (`Capabilities.codec_choice_v1`)**: `version = 1`, random non-zero `scope: u64`, `ready: false`, `acked_decode_rev: 0`, `state_rev: u64`, per-codec encode evidence (`h264`/`hevc`/`av1`), active mode/codec/backend evidence, `start_seq: Option<u64>`, optional `last_op`.
+  2. **Controller Echo (`ClientMediaCaps.codec_choice_v1`)**: echoes `scope`, `version = 1`, monotonic `decode_caps_rev >= 1`, per-codec decode evidence, `activate: false`.
+  3. **Host Ack (`Capabilities.codec_choice_v1`)**: after persisting decode evidence, sets `ready = true` and `acked_decode_rev = rev` across all subsequent authoritative `Capabilities` snapshots without triggering legacy auto-upgrades.
+  4. **Controller Activation (`ClientMediaCaps.codec_choice_v1`)**: after draining/cancelling queued legacy display-control codec ops in strict FIFO order on Stream A, sends `activate: true` with matching `scope` and `decode_caps_rev`. New message kinds (`codec_choice`, `codec_choice_failure`) are sent strictly **after** `activate: true` is enqueued on Stream A.
+
+### 9.2 New Stream A `DisplayControlMsg` Variants (v1 Activated Only)
+- `{"kind": "codec_choice", "scope": <u64>, "request_id": <u64>, "decode_caps_rev": <u64>, "mode": "auto" | "manual", "codec"?: "h264" | "hevc" | "av1"}`:
+  - `request_id` is monotonic non-zero (passed as decimal string across JS IPC boundaries).
+  - Host requires matching `scope`, `v1_activated == true`, and `decode_caps_rev <= acked_decode_rev`; stale/invalid requests are rejected with zero side effects (no pipeline teardown, no breaker reset).
+- `{"kind": "codec_choice_failure", "scope": <u64>, "stream_id": <u16>, "frame_seq": <u64>, "codec": "h264" | "hevc" | "av1", "reason": <CodecRestrictionReason>}`:
+  - Emitted by Controller on attributable desktop decode/swap failures; Host validates `(scope, stream_id == 0, codec, frame_seq in accepted desktop attempt range)` before advancing to the next fallback candidate or updating `last_op`.
+
+### 9.3 Bounded Evidence & Result Enums
+- `CodecSupportState`: `supported | unknown | probing | unsupported`.
+- `CodecAccelerationEvidence`: `verified_hardware | declared_hardware | software | unverified`.
+- `CodecRestrictionReason`: bounded enum (`none`, `no_implementation`, `hardware_disabled`, `protocol_unsupported`, `resolution_exceeded`, `probing`, `unknown_capability`, `low_performance`, `runtime_failed`, `encoder_init_failed`, `decoder_init_failed`, `decode_failed`, `encode_failed`, `busy`, `invalid_request`, `peer_legacy`, `unknown`). Raw driver strings, local paths, and device UIDs are never emitted on the wire.
+- `CodecOpOutcome`: `applied | fallback | rejected | unavailable`.
+
