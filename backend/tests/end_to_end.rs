@@ -33,6 +33,7 @@ struct TestCluster {
     relay_addr: SocketAddr,
     store: Arc<MemoryDeviceStore>,
     ephemeral: Arc<MemoryEphemeralStore>,
+    relay: Arc<RelayServer>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -135,6 +136,7 @@ impl TestCluster {
             relay_addr,
             store,
             ephemeral,
+            relay,
             tasks: vec![udp_task, signal_task, relay_task, http_task],
         }
     }
@@ -719,8 +721,17 @@ async fn relay_rejects_invalid_token_duplicate_role_and_replay() {
         .write_all(&encode_relay_handshake(ROLE_HOST, "tok-dup-role").unwrap())
         .await
         .unwrap();
-    // Give host1 a moment to enter the pending map.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Wait until host1 enters the pending map.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if cluster.relay.stats().pending_handshakes == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("host1 must enter relay pending_handshakes before duplicate host connects");
 
     let mut dup_host = TcpStream::connect(cluster.relay_addr).await.unwrap();
     dup_host

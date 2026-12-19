@@ -893,8 +893,17 @@ async fn m4_concurrent_register_disable_and_kick_maintains_consistency() {
         h.await.unwrap();
     }
 
-    // Wait briefly for all disconnect cleanups to finish, then check invariant.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Wait for all disconnect cleanups to finish, then check invariant.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if hub.in_flight_task_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("all storm connection tasks must finish cleanup");
     assert_eq!(
         hub.is_peer_connected(&rec.device_id),
         ephemeral.is_online(&rec.device_id).await.unwrap(),
@@ -955,7 +964,16 @@ async fn m4_concurrent_register_disable_and_kick_maintains_consistency() {
     for t in reg_tasks {
         t.await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if hub.in_flight_task_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("all disabled-reconnect connection tasks must finish cleanup");
     assert!(!hub.is_peer_connected(&rec.device_id));
     assert!(!ephemeral.is_online(&rec.device_id).await.unwrap());
 

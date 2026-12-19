@@ -17,13 +17,13 @@ pub(super) const COPY_POOL_SHARD_CAP: usize = 16;
 const _: () = assert!(COPY_POOL_SHARDS * COPY_POOL_SHARD_CAP * COPY_BUF_SIZE == 8 * 1024 * 1024);
 pub(super) const USERSPACE_YIELD_BYTES: usize = 128 * 1024;
 
-static COPY_BUF_POOL: CopyBufPool = CopyBufPool::new();
+pub(super) static COPY_BUF_POOL: CopyBufPool = CopyBufPool::new();
 
 pub(super) struct CopyBufPool {
-    shards: [std::sync::Mutex<Vec<Vec<u8>>>; COPY_POOL_SHARDS],
+    pub(super) shards: [std::sync::Mutex<Vec<Vec<u8>>>; COPY_POOL_SHARDS],
     next_shard: AtomicUsize,
     #[cfg(test)]
-    live: AtomicUsize,
+    pub(super) live: AtomicUsize,
 }
 
 impl CopyBufPool {
@@ -38,43 +38,33 @@ impl CopyBufPool {
 
     pub(super) fn get(&self) -> PooledBuf<'_> {
         let start = self.next_shard.fetch_add(1, Ordering::Relaxed) % COPY_POOL_SHARDS;
-        if let Some(buf) = self.shards[start]
+        // Bind before branching so Rust 2021 drops shards[start]'s MutexGuard immediately.
+        let first = self.shards[start]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pop()
-        {
-            if buf.len() == COPY_BUF_SIZE {
-                #[cfg(test)]
-                self.live.fetch_add(1, Ordering::SeqCst);
-                return PooledBuf {
-                    pool: self,
-                    shard: start,
-                    buf,
-                };
-            }
-        }
-        for offset in 1..COPY_POOL_SHARDS {
-            let idx = (start + offset) % COPY_POOL_SHARDS;
-            if let Ok(mut guard) = self.shards[idx].try_lock() {
-                if let Some(buf) = guard.pop() {
-                    if buf.len() == COPY_BUF_SIZE {
-                        #[cfg(test)]
-                        self.live.fetch_add(1, Ordering::SeqCst);
-                        return PooledBuf {
-                            pool: self,
-                            shard: idx,
-                            buf,
-                        };
+            .filter(|buf| buf.len() == COPY_BUF_SIZE);
+        let (shard, buf) = if let Some(buf) = first {
+            (start, buf)
+        } else {
+            let mut found = None;
+            for offset in 1..COPY_POOL_SHARDS {
+                let idx = (start + offset) % COPY_POOL_SHARDS;
+                if let Ok(mut guard) = self.shards[idx].try_lock() {
+                    if let Some(buf) = guard.pop().filter(|b| b.len() == COPY_BUF_SIZE) {
+                        found = Some((idx, buf));
+                        break;
                     }
                 }
             }
-        }
+            found.unwrap_or_else(|| (start, vec![0u8; COPY_BUF_SIZE]))
+        };
         #[cfg(test)]
         self.live.fetch_add(1, Ordering::SeqCst);
         PooledBuf {
             pool: self,
-            shard: start,
-            buf: vec![0u8; COPY_BUF_SIZE],
+            shard,
+            buf,
         }
     }
 
@@ -104,24 +94,6 @@ impl CopyBufPool {
             }
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn live(&self) -> usize {
-        self.live.load(Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub(super) fn pooled_count(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()).len())
-            .sum()
-    }
-}
-
-#[cfg(test)]
-pub(super) fn copy_pool_live() -> usize {
-    COPY_BUF_POOL.live()
 }
 
 pub(super) struct PooledBuf<'a> {

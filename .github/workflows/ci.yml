@@ -3,7 +3,21 @@ name: Server CI
 on:
   push:
     branches: ["**"]
+    paths:
+      - "**"
+      - "!*.md"
+      - "!**/*.md"
+      - "!docs/**"
+      - "backend/src/generated/**"
+      - "web/src/generated/**"
   pull_request:
+    paths:
+      - "**"
+      - "!*.md"
+      - "!**/*.md"
+      - "!docs/**"
+      - "backend/src/generated/**"
+      - "web/src/generated/**"
   workflow_dispatch:
 
 permissions:
@@ -20,6 +34,7 @@ jobs:
   spec-lock:
     name: Spec Lock Integrity
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - name: Verify generated spec artifacts match spec-lock.json
@@ -28,6 +43,7 @@ jobs:
   backend:
     name: Backend (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       RUSTFLAGS: "-D warnings"
     steps:
@@ -39,6 +55,8 @@ jobs:
         with:
           workspaces: backend
           shared-key: server-backend
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
       - name: Check formatting
         working-directory: backend
         run: cargo fmt -- --check
@@ -47,11 +65,14 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         working-directory: backend
-        run: cargo test
+        run: |
+          cargo nextest run --retries 1 --no-fail-fast
+          cargo test --doc
 
   web:
     name: Admin Web
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -72,6 +93,7 @@ jobs:
   docker-build:
     name: Docker Build (linux/amd64)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4

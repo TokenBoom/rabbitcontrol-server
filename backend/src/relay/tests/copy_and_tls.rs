@@ -12,7 +12,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::ephemeral::{EphemeralStore, MemoryEphemeralStore, RelayTokenRecord};
 use crate::relay::copy::{
-    copy_bidirectional_pooled, copy_bidirectional_pooled_with_pool, copy_pool_live, CopyBufPool,
+    copy_bidirectional_pooled, copy_bidirectional_pooled_with_pool, CopyBufPool, COPY_BUF_POOL,
     COPY_BUF_SIZE, COPY_POOL_SHARDS, COPY_POOL_SHARD_CAP, USERSPACE_YIELD_BYTES,
 };
 use crate::relay::types::RelayStream;
@@ -173,10 +173,21 @@ async fn m2_clean_half_close_preserves_reverse_direction() {
     let _ = server_task.await;
 }
 
+fn pool_live(pool: &CopyBufPool) -> usize {
+    pool.live.load(Ordering::SeqCst)
+}
+
+fn pool_pooled_count(pool: &CopyBufPool) -> usize {
+    pool.shards
+        .iter()
+        .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()).len())
+        .sum()
+}
+
 #[tokio::test]
 async fn copy_buf_pool_returns_buffers_when_idle_and_closed() {
     let local_pool: &'static CopyBufPool = Box::leak(Box::new(CopyBufPool::new()));
-    assert_eq!(local_pool.live(), 0);
+    assert_eq!(pool_live(local_pool), 0);
 
     // Exceed global pool capacity (8 * 32 = 256) and ensure cap & live tracking hold.
     let mut checked_out = Vec::new();
@@ -184,12 +195,12 @@ async fn copy_buf_pool_returns_buffers_when_idle_and_closed() {
         checked_out.push(local_pool.get());
     }
     assert_eq!(
-        local_pool.live(),
+        pool_live(local_pool),
         COPY_POOL_SHARDS * COPY_POOL_SHARD_CAP + 16
     );
     drop(checked_out);
-    assert_eq!(local_pool.live(), 0);
-    assert!(local_pool.pooled_count() <= COPY_POOL_SHARDS * COPY_POOL_SHARD_CAP);
+    assert_eq!(pool_live(local_pool), 0);
+    assert!(pool_pooled_count(local_pool) <= COPY_POOL_SHARDS * COPY_POOL_SHARD_CAP);
 
     // Active session parked on Pending must hold 0 live buffers, and 0 after close.
     let (mut a_cli, mut a_srv) = loopback_pair().await;
@@ -226,7 +237,7 @@ async fn copy_buf_pool_returns_buffers_when_idle_and_closed() {
         tokio::task::yield_now().await;
     }
     assert_eq!(
-        local_pool.live(),
+        pool_live(local_pool),
         0,
         "idle active relay session waiting on Pending must hold 0 PooledBufs"
     );
@@ -234,7 +245,7 @@ async fn copy_buf_pool_returns_buffers_when_idle_and_closed() {
     cancel.cancel();
     pump.await.unwrap().unwrap();
     assert_eq!(
-        local_pool.live(),
+        pool_live(local_pool),
         0,
         "closed relay session must hold 0 PooledBufs"
     );
@@ -242,7 +253,7 @@ async fn copy_buf_pool_returns_buffers_when_idle_and_closed() {
     // Also check global COPY_BUF_POOL settles to 0 when idle.
     let global_zero = tokio::time::timeout(Duration::from_millis(500), async {
         loop {
-            if copy_pool_live() == 0 {
+            if pool_live(&COPY_BUF_POOL) == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

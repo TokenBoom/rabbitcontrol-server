@@ -496,7 +496,16 @@ async fn duplicate_reconnect_kicks_old_and_mismatch_rejected() {
     assert_eq!(read_signal_frame(&mut conn1).await.unwrap(), None);
 
     // New connection remains online after old connection finishes cleanup.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if hub.in_flight_task_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("old and rejected connection tasks must finish cleanup leaving conn2 active");
     assert!(hub.is_peer_connected(&device_id));
     assert!(ephemeral.is_online(&device_id).await.unwrap());
 
@@ -1019,11 +1028,20 @@ async fn h10_shutdown_all_kicks_peers_stops_listeners_and_drains_tasks() {
     let tcp_task = tokio::spawn(hub.clone().serve_tcp_signaling_on_listener(tcp_listener));
     let udp_task = tokio::spawn(hub.clone().serve_udp_probe_on_socket(udp_sock));
 
-    // One authenticated peer + one idle unauthenticated pre-auth TCP peer.
+    // One authenticated peer + one idle unauthenticated pre-auth TCP peer (+ UDP worker = 3 tasks).
     let (mut peer, peer_id) = register_peer_helper(tcp_addr, "ed25519:h10-peer", vec![]).await;
     let _idle_pre_auth = TcpStream::connect(tcp_addr).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(hub.in_flight_task_count() >= 2);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if hub.in_flight_task_count() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("pre-auth TCP peer must be accepted into in_flight_tasks");
+    assert!(hub.in_flight_task_count() >= 3);
 
     tokio::time::timeout(Duration::from_secs(2), hub.shutdown_all())
         .await

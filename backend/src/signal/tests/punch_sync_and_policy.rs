@@ -194,8 +194,31 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
     )
     .await
     .unwrap();
-    // Wait briefly for server loop to persist, then verify via ConnectRequest + DB.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Synchronize via same-stream Heartbeat -> HeartbeatAck barrier (reader loop handles
+    // frames strictly serially, so Ack guarantees UpdateAssistState has been persisted).
+    write_signal_frame(
+        &mut android,
+        &SignalMsg::Heartbeat {
+            lan_addrs: vec![],
+            mac_addr: None,
+            wol_enabled: None,
+            nat_type: None,
+            nat_port_delta: None,
+            nat_port_range: None,
+            nat_filtering: None,
+            rtt_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), read_signal_frame(&mut android))
+            .await
+            .expect("HeartbeatAck barrier after UpdateAssistState(true)")
+            .unwrap()
+            .unwrap(),
+        SignalMsg::HeartbeatAck { .. }
+    ));
     let after_enable = store.get_by_id(&android_id).await.unwrap().unwrap();
     assert!(after_enable.allow_remote_control);
     assert!(
@@ -220,7 +243,29 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    write_signal_frame(
+        &mut android,
+        &SignalMsg::Heartbeat {
+            lan_addrs: vec![],
+            mac_addr: None,
+            wol_enabled: None,
+            nat_type: None,
+            nat_port_delta: None,
+            nat_port_range: None,
+            nat_filtering: None,
+            rtt_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), read_signal_frame(&mut android))
+            .await
+            .expect("HeartbeatAck barrier after UpdateAssistState(false)")
+            .unwrap()
+            .unwrap(),
+        SignalMsg::HeartbeatAck { .. }
+    ));
     let after_disable = store.get_by_id(&android_id).await.unwrap().unwrap();
     assert!(!after_disable.allow_remote_control);
     assert!(

@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::MemoryDeviceStore;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn memory_ephemeral_online_udp_and_token_ttl_expiry() {
     let store = MemoryEphemeralStore::new();
     assert_eq!(store.backend_name(), "memory");
@@ -53,7 +53,7 @@ async fn memory_ephemeral_online_udp_and_token_ttl_expiry() {
         .await
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(90)).await;
+    tokio::time::advance(Duration::from_millis(90)).await;
 
     assert!(!store.is_online("111222333").await.unwrap());
     assert!(store.is_online("444555666").await.unwrap());
@@ -70,7 +70,7 @@ async fn memory_ephemeral_online_udp_and_token_ttl_expiry() {
     assert_eq!(store.active_token_count(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn h6_memory_relay_token_cap_enforced_and_expired_reclaimed() {
     let store = MemoryEphemeralStore::with_max_relay_tokens(2);
     let rec = RelayTokenRecord {
@@ -97,7 +97,7 @@ async fn h6_memory_relay_token_cap_enforced_and_expired_reclaimed() {
     assert_eq!(store.active_relay_token_count().await.unwrap(), Some(2));
 
     // Wait for tok-1 to expire; put_relay_token must reclaim expired slots.
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::advance(Duration::from_millis(60)).await;
     store
         .put_relay_token("tok-3", rec.clone(), Duration::from_secs(5))
         .await
@@ -185,7 +185,7 @@ async fn l3_millisecond_ttl_zero_deletes_and_overflow_safe() {
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn l4_cleanup_task_clamps_zero_interval_and_exits_on_drop_or_shutdown() {
     // 1. Duration::ZERO must not panic (clamped to 1ms), and dropping Arc stops the task.
     let store = Arc::new(MemoryEphemeralStore::new());
@@ -194,7 +194,12 @@ async fn l4_cleanup_task_clamps_zero_interval_and_exits_on_drop_or_shutdown() {
         .await
         .unwrap();
     let handle = store.spawn_cleanup_task(Duration::ZERO);
+    // Keep sleep (not advance) under start_paused so auto-advance drives the 1ms interval ticks.
     tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !store.online.contains_key("111222333"),
+        "background cleanup task must actively purge expired online entry"
+    );
     assert!(!store.is_online("111222333").await.unwrap());
 
     drop(store);
@@ -214,7 +219,7 @@ async fn l4_cleanup_task_clamps_zero_interval_and_exits_on_drop_or_shutdown() {
         .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn settings_cache_and_cert_revocation_cache_work() {
     let persistent = Arc::new(MemoryDeviceStore::new());
     let ephemeral = Arc::new(MemoryEphemeralStore::new());
@@ -242,7 +247,7 @@ async fn settings_cache_and_cert_revocation_cache_work() {
     assert!(!cache.get_allow_registration().await.unwrap());
 
     //Wait for TTL expiry -> ephemeral returns None, next read falls back to persistent store and backfills.
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::advance(Duration::from_millis(60)).await;
     assert_eq!(ephemeral.get_allow_registration().await.unwrap(), None);
     assert!(!cache.get_allow_registration().await.unwrap());
     assert_eq!(
@@ -258,11 +263,11 @@ async fn settings_cache_and_cert_revocation_cache_work() {
     assert!(ephemeral.is_cert_revoked("abcd1234").await.unwrap());
     assert!(!ephemeral.is_cert_revoked("deadbeef").await.unwrap());
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::advance(Duration::from_millis(60)).await;
     assert!(!ephemeral.is_cert_revoked("ABCD1234").await.unwrap());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn memory_dual_stack_public_udp_v4_v6_and_expiry() {
     let store = MemoryEphemeralStore::new();
     let v4: SocketAddr = "203.0.113.10:51234".parse().unwrap();
@@ -286,7 +291,7 @@ async fn memory_dual_stack_public_udp_v4_v6_and_expiry() {
     );
 
     // Wait for v4 to expire while v6 remains valid; cleanup_expired purges expired v4 only.
-    tokio::time::sleep(Duration::from_millis(70)).await;
+    tokio::time::advance(Duration::from_millis(70)).await;
     store.cleanup_expired();
     // Legacy get_public_udp falls back to surviving v6 instead of returning None.
     assert_eq!(store.get_public_udp("111222333").await.unwrap(), Some(v6));
@@ -454,7 +459,7 @@ async fn memory_multi_egress_extra_v4_cap_dedup_drift_and_cleanup() {
     assert_eq!(store.get_public_udp_all(id).await.unwrap(), vec![v6]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn memory_extra_v4_only_slot_expiry_and_clear_lifecycle() {
     let store = MemoryEphemeralStore::new();
     let id = "444555666";
@@ -478,7 +483,7 @@ async fn memory_extra_v4_only_slot_expiry_and_clear_lifecycle() {
     );
 
     // Wait for e_short to expire; cleanup_expired removes e_short but retains e_long.
-    tokio::time::sleep(Duration::from_millis(70)).await;
+    tokio::time::advance(Duration::from_millis(70)).await;
     store.cleanup_expired();
     assert_eq!(store.get_public_udp_all(id).await.unwrap(), vec![e_long]);
 

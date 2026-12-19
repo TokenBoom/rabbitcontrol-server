@@ -27,7 +27,7 @@ async fn controller_kick_clears_immediately_while_reconnect_replace_and_transien
         ephemeral,
         auth_authority,
         SignalConfig {
-            offline_controller_grace_ttl: Duration::from_millis(120),
+            offline_controller_grace_ttl: Duration::from_millis(350),
             ..SignalConfig::default()
         },
     ));
@@ -135,12 +135,20 @@ async fn controller_kick_clears_immediately_while_reconnect_replace_and_transien
             .unwrap(),
         SignalMsg::DeviceStatusChanged { ref device_id, online: false, .. } if device_id == &ctrl_id
     ));
-    // Immediately after normal disconnect (within 120ms grace TTL): still preserved!
+    // Immediately after normal disconnect (within 350ms grace TTL): still preserved!
     assert_eq!(hub.peer_active_controllers(&host_id).len(), 1);
 
-    // After grace TTL elapses (120ms -> sleep 180ms) with no active relay: pruned & broadcast!
-    tokio::time::sleep(Duration::from_millis(180)).await;
-    assert!(hub.peer_active_controllers(&host_id).is_empty());
+    // Once grace TTL elapses with no active relay: lazily pruned & broadcast!
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if hub.peer_active_controllers(&host_id).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("offline controller must be lazily pruned once grace TTL elapses");
     match tokio::time::timeout(Duration::from_secs(2), read_signal_frame(&mut watcher))
         .await
         .expect("watcher should receive pruned DeviceControlStateChanged after grace TTL")
@@ -229,7 +237,7 @@ async fn online_controller_long_session_not_evicted_while_offline_ghost_pruned_a
         ephemeral,
         auth_authority,
         SignalConfig {
-            offline_controller_grace_ttl: Duration::from_millis(80),
+            offline_controller_grace_ttl: Duration::from_millis(350),
             ..SignalConfig::default()
         },
     ));
@@ -308,11 +316,19 @@ async fn online_controller_long_session_not_evicted_while_offline_ghost_pruned_a
     // Within grace TTL: both entries remain visible.
     assert_eq!(hub.peer_active_controllers(&host_id).len(), 2);
 
-    // Sleep past offline_controller_grace_ttl (80ms -> sleep 140ms).
-    tokio::time::sleep(Duration::from_millis(140)).await;
-
-    // Online controller MUST NOT be evicted; offline ghost MUST be pruned and broadcast!
-    let live = hub.peer_active_controllers(&host_id);
+    // Wait for offline_controller_grace_ttl (350ms) to elapse; online controller MUST NOT be
+    // evicted while offline ghost MUST be lazily pruned and broadcast!
+    let live = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let cur = hub.peer_active_controllers(&host_id);
+            if cur.len() == 1 {
+                break cur;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("offline ghost controller must be lazily pruned once grace TTL elapses");
     assert_eq!(live, vec![online_entry.clone()]);
 
     match tokio::time::timeout(Duration::from_secs(2), read_signal_frame(&mut watcher))
