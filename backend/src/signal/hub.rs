@@ -190,6 +190,104 @@ impl SignalHub {
             .len()
     }
 
+    fn prune_rate_limit_table<K>(
+        table: &DashMap<K, VecDeque<Instant>>,
+        window: std::time::Duration,
+        now: Instant,
+    ) -> usize
+    where
+        K: Eq + std::hash::Hash,
+    {
+        let mut removed = 0usize;
+        table.retain(|_, q| {
+            while q
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+            {
+                q.pop_front();
+            }
+            let keep = !q.is_empty();
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        crate::mem::shrink_dashmap_if_sparse(table);
+        removed
+    }
+
+    /// Reclaim expired entries across all non-active signaling rate-limit and transient tables
+    /// and shrink sparse backing maps. Never touches the active `peers` map.
+    pub fn cleanup_stale_state(&self) -> usize {
+        self.cleanup_stale_state_at(Instant::now())
+    }
+
+    pub(crate) fn cleanup_stale_state_at(&self, now: Instant) -> usize {
+        let mut removed = 0usize;
+        removed += Self::prune_rate_limit_table(
+            &self.connect_rate_limits,
+            self.config.connect_rate_limit_window,
+            now,
+        );
+        removed += Self::prune_rate_limit_table(
+            &self.udp_rate_limits,
+            self.config.udp_rate_limit_window,
+            now,
+        );
+        removed += Self::prune_rate_limit_table(
+            &self.tcp_probe_rate_limits,
+            self.config.udp_rate_limit_window,
+            now,
+        );
+        removed += Self::prune_rate_limit_table(
+            &self.wol_rate_limits,
+            self.config.wol_rate_limit_window,
+            now,
+        );
+        removed += Self::prune_rate_limit_table(
+            &self.wol_caller_rate_limits,
+            self.config.wol_caller_rate_limit_window,
+            now,
+        );
+
+        self.issued_relay_tokens.retain(|_, exp| {
+            let keep = *exp > now;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        crate::mem::shrink_dashmap_if_sparse(&self.issued_relay_tokens);
+
+        self.recent_connect_sessions.retain(|_, meta| {
+            let keep =
+                now.saturating_duration_since(meta.created_at) < DEFAULT_RECENT_CONNECT_SESSION_TTL;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        crate::mem::shrink_dashmap_if_sparse(&self.recent_connect_sessions);
+
+        let grace = self.config.offline_controller_grace_ttl;
+        self.recent_peer_disconnects.retain(|_, ts| {
+            let keep = now.saturating_duration_since(*ts) < grace;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        crate::mem::shrink_dashmap_if_sparse(&self.recent_peer_disconnects);
+
+        removed += self
+            .pending_tcp_punches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_expired(now);
+
+        removed
+    }
+
     /// Return a cloned `Arc<UdpSocket>` handle for the currently registered secondary UDP probe
     /// reply socket without holding the lock across `.await`.
     pub(super) fn udp_alt_reply_socket_snapshot(&self) -> Option<Arc<tokio::net::UdpSocket>> {

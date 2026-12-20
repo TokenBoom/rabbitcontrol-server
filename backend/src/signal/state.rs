@@ -529,6 +529,33 @@ impl PendingTcpPunchStore {
         }
         removed
     }
+
+    /// Remove all expired entries regardless of FIFO ordering, compact stale FIFO references,
+    /// and shrink sparse backing storage even when `removed == 0` (to reclaim post-burst peaks).
+    pub(super) fn purge_expired(&mut self, now: Instant) -> usize {
+        let expired_keys: Vec<PendingTcpPunchKey> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.expires_at <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut removed = 0usize;
+        for key in expired_keys {
+            if self.remove_inner(&key).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.fifo
+                .retain(|(seq, key)| self.entries.get(key).is_some_and(|e| e.seq == *seq));
+        } else {
+            self.maybe_compact_fifo();
+        }
+        crate::mem::shrink_hashmap_if_sparse(&mut self.entries);
+        crate::mem::shrink_hashmap_if_sparse(&mut self.by_peer);
+        crate::mem::shrink_vecdeque_if_sparse(&mut self.fifo);
+        removed
+    }
 }
 
 impl ActivePeer {

@@ -259,6 +259,10 @@ impl MemoryEphemeralStore {
         });
         self.relay_tokens.retain(|_, (_, exp)| *exp > now);
         self.revoked_certs.retain(|_, exp| *exp > now);
+        crate::mem::shrink_dashmap_if_sparse(&self.online);
+        crate::mem::shrink_dashmap_if_sparse(&self.public_udp);
+        crate::mem::shrink_dashmap_if_sparse(&self.relay_tokens);
+        crate::mem::shrink_dashmap_if_sparse(&self.revoked_certs);
         let mut reg = self
             .allow_registration
             .lock()

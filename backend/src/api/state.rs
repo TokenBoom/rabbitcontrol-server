@@ -138,6 +138,44 @@ impl AuthRateLimiter {
             self.window,
         )
     }
+
+    fn prune_table(
+        table: &DashMap<String, VecDeque<Instant>>,
+        window: Duration,
+        now: Instant,
+    ) -> usize {
+        let mut removed = 0usize;
+        table.retain(|_, q| {
+            while q
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+            {
+                q.pop_front();
+            }
+            let keep = !q.is_empty();
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        crate::mem::shrink_dashmap_if_sparse(table);
+        removed
+    }
+
+    /// Reclaim expired IP/email rate-limit buckets and shrink sparse maps back to OS.
+    pub fn cleanup_expired(&self) -> usize {
+        self.cleanup_expired_at(Instant::now())
+    }
+
+    pub(crate) fn cleanup_expired_at(&self, now: Instant) -> usize {
+        Self::prune_table(&self.by_ip, self.window, now)
+            + Self::prune_table(&self.by_email, self.window, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_capacities(&self) -> (usize, usize) {
+        (self.by_ip.capacity(), self.by_email.capacity())
+    }
 }
 
 #[derive(Clone)]

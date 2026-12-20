@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 
+mod main_mem;
+
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,7 +37,7 @@ const DEFAULT_SIGNAL_ADDR: &str = "[::]:21116";
 const DEFAULT_RELAY_ADDR: &str = "[::]:21117";
 const DEFAULT_LOG_FILTER: &str = "info,rc_server=info,tower_http=info";
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const COPY_POOL_SHRINK_INTERVAL: Duration = Duration::from_secs(60);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -503,11 +505,18 @@ async fn wait_for_shutdown_signal() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Disable Linux THP during single-threaded startup before Tokio spawns worker threads so
+    // hosts with `THP=[always]` do not collapse sparse 4 KiB pages into 2 MiB huge pages.
+    rc_server::mem::disable_thp_if_needed();
+
     // Run `async_main` on the Tokio worker pool rather than directly on the `block_on` main
     // thread so mimalloc does not accumulate long-lived cross-thread freed spans on an
     // unscheduled main thread heap.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .on_thread_park(|| {
+            main_mem::mi_collect_if_stale();
+        })
         .build()?;
     rt.block_on(async {
         tokio::spawn(async_main()).await.map_err(
@@ -685,6 +694,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     signal_hub.attach_relay_server(Arc::clone(&relay_server));
 
     let tls_enabled = !cfg.plain_http;
+    let auth_rate_limiter = Arc::new(AuthRateLimiter::default());
     let app_state = AppState {
         device_store,
         auth_store: Arc::clone(&auth_store),
@@ -706,7 +716,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         cors_origins: cfg.cors_origin.clone(),
         tls_enabled,
         web_dir: web_dir.clone(),
-        auth_rate_limiter: Arc::new(AuthRateLimiter::default()),
+        auth_rate_limiter: Arc::clone(&auth_rate_limiter),
         allow_unauthenticated_legacy_admin: false,
     };
     let (http_app, web_app) = if web_listener.is_some() {
@@ -749,25 +759,57 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
 
     // 6. Spawn all listeners into a tracked JoinSet so any fatal exit triggers coordinated shutdown.
-    let mut copy_pool_shrink_task = Some({
-        let shrink_shutdown = shutdown_rx.clone();
+    let mut maintenance_task = Some({
+        let maintenance_shutdown = shutdown_rx.clone();
+        let collect_shutdown = shutdown_rx.clone();
+        let maint_auth_limiter = Arc::clone(&auth_rate_limiter);
+        let maint_signal_hub = Arc::clone(&signal_hub);
+        let maint_relay_server = Arc::clone(&relay_server);
         tokio::spawn(async move {
-            let shutdown_fut = wait_for_watch_shutdown(shrink_shutdown);
+            let shutdown_fut = wait_for_watch_shutdown(maintenance_shutdown);
             tokio::pin!(shutdown_fut);
-            let mut ticker = tokio::time::interval(COPY_POOL_SHRINK_INTERVAL);
+            let mut ticker = tokio::time::interval(MAINTENANCE_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
+            let mut mi_collect_armed = true;
+            let mut last_total_sessions: u64 = 0;
             loop {
                 tokio::select! {
                     biased;
                     _ = &mut shutdown_fut => break,
                     _ = ticker.tick() => {
-                        let freed = rc_server::relay::shrink_idle_copy_pool();
-                        if freed > 0 {
+                        let (freed_bufs, copy_pool_active) =
+                            rc_server::relay::shrink_idle_copy_pool_with_activity();
+                        let auth_reclaimed = maint_auth_limiter.cleanup_expired();
+                        let signal_reclaimed = maint_signal_hub.cleanup_stale_state();
+                        let relay_reclaimed = maint_relay_server.cleanup_stale_state();
+                        let relay_stats = maint_relay_server.stats();
+                        let sessions_ran = relay_stats.total_sessions != last_total_sessions;
+                        last_total_sessions = relay_stats.total_sessions;
+                        let relay_busy = copy_pool_active
+                            || relay_stats.active_sessions > 0
+                            || relay_stats.pending_handshakes > 0;
+                        let total_reclaimed =
+                            freed_bufs + auth_reclaimed + signal_reclaimed + relay_reclaimed;
+                        if total_reclaimed > 0 {
                             debug!(
-                                freed_buffers = freed,
-                                freed_kib = freed * 64,
-                                "reclaimed idle relay copy buffers"
+                                freed_buffers = freed_bufs,
+                                freed_kib = freed_bufs * 64,
+                                auth_reclaimed,
+                                signal_reclaimed,
+                                relay_reclaimed,
+                                "reclaimed idle buffers and expired server rate-limit/transient state"
+                            );
+                        }
+                        if relay_busy {
+                            mi_collect_armed = true;
+                        } else if total_reclaimed > 0 || sessions_ran || mi_collect_armed {
+                            mi_collect_armed = false;
+                            main_mem::trigger_all_worker_mi_collect(collect_shutdown.clone()).await;
+                            debug!(
+                                total_reclaimed,
+                                sessions_ran,
+                                "completed idle cross-worker mimalloc reclamation"
                             );
                         }
                     }
@@ -937,9 +979,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let _ = handle.await;
                 cleanup_task = None;
             }
-            if let Some(handle) = copy_pool_shrink_task.as_mut() {
+            if let Some(handle) = maintenance_task.as_mut() {
                 let _ = handle.await;
-                copy_pool_shrink_task = None;
+                maintenance_task = None;
             }
         };
 
@@ -968,7 +1010,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if let Some(handle) = cleanup_task.take() {
                 handle.abort();
             }
-            if let Some(handle) = copy_pool_shrink_task.take() {
+            if let Some(handle) = maintenance_task.take() {
                 handle.abort();
             }
         }

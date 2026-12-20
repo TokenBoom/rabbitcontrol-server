@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,10 +23,11 @@ use super::types::{
 };
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
-const SESSION_KICK_SEQ_PRUNE_THRESHOLD: usize = 1024;
-const MAX_SESSION_KICK_SEQ_ENTRIES: usize = 16_384;
-const SESSION_KICK_SEQ_PRUNE_INTERVAL_SECS: u64 = 1;
-const SESSION_KICK_SEQ_MIN_TTL: Duration = Duration::from_secs(60);
+const KICK_SEQ_PRUNE_THRESHOLD: usize = 1024;
+const MAX_KICK_SEQ_ENTRIES: usize = 16_384;
+const KICK_SEQ_PRUNE_INTERVAL_SECS: u64 = 1;
+const KICK_SEQ_MIN_TTL: Duration = Duration::from_secs(60);
+const KICK_SEQ_MIN_TTL_FLOOR: Duration = Duration::from_secs(120);
 
 pub struct RelayServer {
     pub(super) device_store: Arc<dyn DeviceStore>,
@@ -41,11 +42,15 @@ pub struct RelayServer {
     pub(super) active_sessions: DashMap<u64, ActiveRelaySession>,
     pub(super) active_session_count: AtomicUsize,
     pub(super) kick_seq: AtomicU64,
-    pub(super) device_kick_seq: DashMap<String, u64>,
+    pub(super) device_kick_seq: DashMap<String, (u64, Instant)>,
     pub(super) session_kick_seq: DashMap<String, (u64, Instant)>,
-    pub(super) session_kick_seq_started_at: Instant,
+    pub(super) kick_seq_started_at: Instant,
     pub(super) last_session_kick_prune_sec: AtomicU64,
+    pub(super) last_device_kick_prune_sec: AtomicU64,
+    pub(super) session_kick_pruning: AtomicBool,
+    pub(super) device_kick_pruning: AtomicBool,
     pub(super) evicted_session_kick_floor: AtomicU64,
+    pub(super) evicted_device_kick_floor: AtomicU64,
     pub(super) next_id: AtomicU64,
     pub(super) total_sessions: AtomicU64,
     pub(super) total_bytes_up: Arc<AtomicU64>,
@@ -74,9 +79,13 @@ impl RelayServer {
             kick_seq: AtomicU64::new(0),
             device_kick_seq: DashMap::new(),
             session_kick_seq: DashMap::new(),
-            session_kick_seq_started_at: Instant::now(),
+            kick_seq_started_at: Instant::now(),
             last_session_kick_prune_sec: AtomicU64::new(0),
+            last_device_kick_prune_sec: AtomicU64::new(0),
+            session_kick_pruning: AtomicBool::new(false),
+            device_kick_pruning: AtomicBool::new(false),
             evicted_session_kick_floor: AtomicU64::new(0),
+            evicted_device_kick_floor: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             total_sessions: AtomicU64::new(0),
             total_bytes_up: Arc::new(AtomicU64::new(0)),
@@ -141,32 +150,45 @@ impl RelayServer {
             .any(|entry| entry.host_id == norm || entry.client_id == norm)
     }
 
-    fn session_kick_seq_ttl(&self) -> Duration {
-        let base = self
-            .config
-            .pair_timeout
-            .max(self.config.handshake_timeout)
-            .saturating_mul(2)
-            .saturating_add(SESSION_KICK_SEQ_MIN_TTL);
-        base.max(SESSION_KICK_SEQ_MIN_TTL)
+    /// Maximum lifetime a kick watermark must remain valid to cover any unactivated connection
+    /// traversing mTLS handshake + RCR1 read + token resolve + pairing wait plus store headroom.
+    pub(super) fn kick_seq_ttl(&self) -> Duration {
+        self.config
+            .handshake_timeout
+            .saturating_mul(3)
+            .saturating_add(self.config.pair_timeout)
+            .saturating_add(KICK_SEQ_MIN_TTL)
+            .max(KICK_SEQ_MIN_TTL_FLOOR)
     }
 
-    fn prune_session_kick_seq_if_needed(&self, now: Instant) {
-        let len = self.session_kick_seq.len();
-        if len < SESSION_KICK_SEQ_PRUNE_THRESHOLD {
+    fn prune_kick_seq_map_if_needed(
+        map: &DashMap<String, (u64, Instant)>,
+        started_at: Instant,
+        last_prune_sec: &AtomicU64,
+        pruning_flag: &AtomicBool,
+        evicted_floor: &AtomicU64,
+        ttl: Duration,
+        now: Instant,
+    ) {
+        struct PruneGuard<'a>(&'a AtomicBool);
+        impl Drop for PruneGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        let len = map.len();
+        if len < KICK_SEQ_PRUNE_THRESHOLD {
             return;
         }
-        let over_hard_cap = len >= MAX_SESSION_KICK_SEQ_ENTRIES;
+        let over_hard_cap = len >= MAX_KICK_SEQ_ENTRIES;
         if !over_hard_cap {
-            let now_sec = now
-                .saturating_duration_since(self.session_kick_seq_started_at)
-                .as_secs();
-            let last_sec = self.last_session_kick_prune_sec.load(Ordering::Acquire);
-            if now_sec.saturating_sub(last_sec) < SESSION_KICK_SEQ_PRUNE_INTERVAL_SECS {
+            let now_sec = now.saturating_duration_since(started_at).as_secs();
+            let last_sec = last_prune_sec.load(Ordering::Acquire);
+            if now_sec.saturating_sub(last_sec) < KICK_SEQ_PRUNE_INTERVAL_SECS {
                 return;
             }
-            if self
-                .last_session_kick_prune_sec
+            if last_prune_sec
                 .compare_exchange(last_sec, now_sec, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
@@ -174,37 +196,73 @@ impl RelayServer {
             }
         }
 
-        let ttl = self.session_kick_seq_ttl();
-        self.session_kick_seq
-            .retain(|_, (_, recorded_at)| now.saturating_duration_since(*recorded_at) < ttl);
+        // Single-flight gate: even under an `over_hard_cap` burst across many concurrent Tokio
+        // worker tasks, only one task scans, allocates, and evicts at a time, eliminating write-
+        // lock storms, multi-thread allocation spikes, and redundant over-eviction.
+        if pruning_flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _prune_guard = PruneGuard(pruning_flag);
 
-        // Enforce hard cap by batch-evicting the oldest 25% of entries and advancing the
-        // monotonic `evicted_session_kick_floor` watermark so Dekker checks never miss a kick.
-        if self.session_kick_seq.len() >= MAX_SESSION_KICK_SEQ_ENTRIES {
-            let target_len = (MAX_SESSION_KICK_SEQ_ENTRIES * 3) / 4;
-            let mut entries: Vec<(String, u64, Instant)> = self
-                .session_kick_seq
-                .iter()
-                .map(|e| (e.key().clone(), e.value().0, e.value().1))
-                .collect();
+        map.retain(|_, (_, recorded_at)| now.saturating_duration_since(*recorded_at) < ttl);
+
+        // Enforce hard cap by batch-evicting the oldest 25% of entries ordered by strictly
+        // monotonic `seq` (minimizing `max_candidate_seq` / `evicted_floor` even under coarse
+        // OS clocks or microsecond bursts). Advance `evicted_floor` BEFORE removing entries from
+        // the DashMap; paired with `was_kicked_since` reading the DashMap BEFORE `evicted_floor`,
+        // shard lock release->acquire guarantees zero TOCTOU gap.
+        if map.len() >= MAX_KICK_SEQ_ENTRIES {
+            let target_len = (MAX_KICK_SEQ_ENTRIES * 3) / 4;
+            let mut entries: Vec<(String, u64)> =
+                map.iter().map(|e| (e.key().clone(), e.value().0)).collect();
             if entries.len() > target_len {
                 let to_evict = entries.len() - target_len;
-                entries.select_nth_unstable_by_key(to_evict - 1, |(_, _, ts)| *ts);
-                let mut max_evicted_seq = 0u64;
-                for (key, seq, _) in entries.into_iter().take(to_evict) {
-                    if let Some((_, (removed_seq, _))) = self
-                        .session_kick_seq
-                        .remove_if(&key, |_, (cur_seq, _)| *cur_seq <= seq)
-                    {
-                        max_evicted_seq = max_evicted_seq.max(removed_seq);
-                    }
+                entries.select_nth_unstable_by_key(to_evict - 1, |(_, seq)| *seq);
+                let evict_slice = &entries[..to_evict];
+                let max_candidate_seq = evict_slice.iter().map(|(_, seq)| *seq).max().unwrap_or(0);
+                if max_candidate_seq > 0 {
+                    evicted_floor.fetch_max(max_candidate_seq, Ordering::AcqRel);
                 }
-                if max_evicted_seq > 0 {
-                    self.evicted_session_kick_floor
-                        .fetch_max(max_evicted_seq, Ordering::AcqRel);
+                for (key, seq) in evict_slice {
+                    let _ = map.remove_if(key, |_, (cur_seq, _)| *cur_seq <= *seq);
                 }
             }
         }
+    }
+
+    /// Reclaim expired session/device kick watermarks and shrink sparse maps back to OS.
+    ///
+    /// Called periodically from the maintenance task. Never advances `evicted_*_floor` because
+    /// only entries older than [`Self::kick_seq_ttl`] (exceeding any live unactivated handshake)
+    /// are removed.
+    pub fn cleanup_stale_state(&self) -> usize {
+        self.cleanup_stale_state_at(Instant::now())
+    }
+
+    pub(crate) fn cleanup_stale_state_at(&self, now: Instant) -> usize {
+        let ttl = self.kick_seq_ttl();
+        let mut removed = 0usize;
+        self.session_kick_seq.retain(|_, (_, recorded_at)| {
+            let keep = now.saturating_duration_since(*recorded_at) < ttl;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        crate::mem::shrink_dashmap_if_sparse(&self.session_kick_seq);
+
+        self.device_kick_seq.retain(|_, (_, recorded_at)| {
+            let keep = now.saturating_duration_since(*recorded_at) < ttl;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        crate::mem::shrink_dashmap_if_sparse(&self.device_kick_seq);
+        removed
     }
 
     /// Force-terminate all active AND pending waiting relay sessions matching `session_id`,
@@ -216,12 +274,20 @@ impl RelayServer {
         }
         let seq = self.kick_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let now = Instant::now();
-        self.prune_session_kick_seq_if_needed(now);
+        Self::prune_kick_seq_map_if_needed(
+            &self.session_kick_seq,
+            self.kick_seq_started_at,
+            &self.last_session_kick_prune_sec,
+            &self.session_kick_pruning,
+            &self.evicted_session_kick_floor,
+            self.kick_seq_ttl(),
+            now,
+        );
         self.session_kick_seq
             .entry(session_id.to_string())
             .and_modify(|(v, ts)| {
                 *v = (*v).max(seq);
-                *ts = now;
+                *ts = (*ts).max(now);
             })
             .or_insert((seq, now));
 
@@ -244,14 +310,27 @@ impl RelayServer {
     }
 
     /// Force-terminate all active AND pending waiting relay sessions involving `device_id`,
-    /// recording a monotonic per-device kick watermark so in-flight handoffs cannot slip through.
+    /// recording a bounded monotonic per-device kick watermark so in-flight handoffs cannot slip through.
     pub fn kick_device_sessions(&self, device_id: &str) -> usize {
         let norm = normalize_device_id(device_id);
         let seq = self.kick_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let now = Instant::now();
+        Self::prune_kick_seq_map_if_needed(
+            &self.device_kick_seq,
+            self.kick_seq_started_at,
+            &self.last_device_kick_prune_sec,
+            &self.device_kick_pruning,
+            &self.evicted_device_kick_floor,
+            self.kick_seq_ttl(),
+            now,
+        );
         self.device_kick_seq
             .entry(norm.clone())
-            .and_modify(|v| *v = (*v).max(seq))
-            .or_insert(seq);
+            .and_modify(|(v, ts)| {
+                *v = (*v).max(seq);
+                *ts = (*ts).max(now);
+            })
+            .or_insert((seq, now));
         let mut kicked = 0usize;
         for entry in self.active_sessions.iter() {
             if entry.host_id == norm || entry.client_id == norm {
@@ -277,19 +356,21 @@ impl RelayServer {
         client_id: &str,
         since_seq: u64,
     ) -> bool {
-        self.evicted_session_kick_floor.load(Ordering::Acquire) > since_seq
-            || self
-                .session_kick_seq
-                .get(session_id)
-                .is_some_and(|v| v.0 > since_seq)
+        // Read DashMaps BEFORE `evicted_*_floor` (reverse of prune's write order: advance floor
+        // BEFORE removing entries) so shard lock release->acquire prevents any TOCTOU miss.
+        self.session_kick_seq
+            .get(session_id)
+            .is_some_and(|v| v.0 > since_seq)
             || self
                 .device_kick_seq
                 .get(host_id)
-                .is_some_and(|v| *v > since_seq)
+                .is_some_and(|v| v.0 > since_seq)
             || self
                 .device_kick_seq
                 .get(client_id)
-                .is_some_and(|v| *v > since_seq)
+                .is_some_and(|v| v.0 > since_seq)
+            || self.evicted_session_kick_floor.load(Ordering::Acquire) > since_seq
+            || self.evicted_device_kick_floor.load(Ordering::Acquire) > since_seq
     }
 
     /// O(1) strictly monotonic relay statistics snapshot.

@@ -1111,12 +1111,12 @@ fn copy_buf_pool_shrink_idle_reclaims_only_after_quiet_interval() {
     assert_eq!(pool_pooled_count(&pool), 0);
 
     // Subsequent sweep on an empty pool is a no-op and new borrows continue working cleanly.
-    assert_eq!(pool.shrink_idle(), 0);
+    assert_eq!(pool.shrink_idle_with_activity(), (0, false));
     let fresh = pool.get();
     drop(fresh);
     assert_eq!(pool_pooled_count(&pool), 1);
-    assert_eq!(pool.shrink_idle(), 0);
-    assert_eq!(pool.shrink_idle(), 1);
+    assert_eq!(pool.shrink_idle_with_activity(), (0, true));
+    assert_eq!(pool.shrink_idle_with_activity(), (1, false));
     assert_eq!(pool_pooled_count(&pool), 0);
 }
 

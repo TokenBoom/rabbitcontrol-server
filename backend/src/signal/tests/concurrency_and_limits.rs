@@ -1121,3 +1121,131 @@ async fn memory_ephemeral_does_not_leak_issued_relay_tokens_and_os_len_matches_s
         "MemoryEphemeralStore reports exact counts so fallback issued_relay_tokens must not accumulate"
     );
 }
+
+#[tokio::test]
+async fn signal_hub_cleanup_stale_state_at_reclaims_all_nine_structures_and_preserves_peers() {
+    use crate::signal::state::{canonical_tcp_punch_key, PendingTcpPunchInsert};
+    use std::collections::VecDeque;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Instant;
+
+    let store = Arc::new(MemoryDeviceStore::new());
+    let ephemeral = Arc::new(MemoryEphemeralStore::new());
+    let hub = Arc::new(SignalHub::new(store, ephemeral, SignalConfig::default()));
+
+    // Register one live peer to verify cleanup never touches active `peers`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(hub.clone().serve_tcp_signaling_on_listener(listener));
+    let (live_client, live_id) =
+        register_peer_helper(tcp_addr, "ed25519:cleanup-live-peer", vec![]).await;
+    assert!(hub.is_peer_connected(&live_id));
+
+    let base = Instant::now();
+
+    // Populate all 9 non-active rate-limit and transient structures.
+    for i in 0..80usize {
+        let mut q = VecDeque::new();
+        q.push_back(base);
+        hub.connect_rate_limits
+            .insert(format!("caller-{i}"), q.clone());
+        hub.wol_rate_limits.insert(format!("target-{i}"), q.clone());
+        hub.wol_caller_rate_limits
+            .insert(format!("wol-caller-{i}"), q.clone());
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i % 250) as u8));
+        hub.udp_rate_limits.insert(ip, q.clone());
+        hub.tcp_probe_rate_limits.insert(ip, q);
+        hub.issued_relay_tokens
+            .insert(format!("tok-{i}"), base + Duration::from_secs(30));
+        hub.record_recent_connect_session(
+            format!("sess-{i}"),
+            "100000001".to_string(),
+            "100000002".to_string(),
+            None,
+        );
+        hub.record_recent_peer_disconnect(&format!("{:09}", 700_000_000 + i));
+    }
+
+    // Seed non-monotonic PendingTcpPunchStore: front entry lives longer than trailing entries
+    // so full FIFO compaction (not just front-pop) is exercised.
+    {
+        let mut pending = hub
+            .pending_tcp_punches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending
+            .insert_with_capacity(
+                PendingTcpPunchInsert {
+                    key: canonical_tcp_punch_key("sess-long", Some("n"), "100000001", "100000002"),
+                    initiator_id: "100000001".to_string(),
+                    initiator_conn_id: 1,
+                    public_tcp_addrs: vec![],
+                    lan_tcp_addrs: vec![],
+                    expires_at: base + Duration::from_secs(600),
+                },
+                1024,
+                base,
+            )
+            .unwrap();
+        for i in 0..80usize {
+            pending
+                .insert_with_capacity(
+                    PendingTcpPunchInsert {
+                        key: canonical_tcp_punch_key(
+                            &format!("sess-short-{i}"),
+                            Some("n"),
+                            "100000001",
+                            "100000002",
+                        ),
+                        initiator_id: "100000001".to_string(),
+                        initiator_conn_id: (i + 2) as u64,
+                        public_tcp_addrs: vec![],
+                        lan_tcp_addrs: vec![],
+                        expires_at: base + Duration::from_secs(15),
+                    },
+                    1024,
+                    base,
+                )
+                .unwrap();
+        }
+    }
+
+    // Advance past every window/TTL except the long-lived pending punch (600s).
+    let after_all_short = base + Duration::from_secs(180);
+    let reclaimed_mid = hub.cleanup_stale_state_at(after_all_short);
+    assert_eq!(reclaimed_mid, 80 * 9);
+    assert!(hub.connect_rate_limits.is_empty());
+    assert!(hub.udp_rate_limits.is_empty());
+    assert!(hub.tcp_probe_rate_limits.is_empty());
+    assert!(hub.wol_rate_limits.is_empty());
+    assert!(hub.wol_caller_rate_limits.is_empty());
+    assert!(hub.issued_relay_tokens.is_empty());
+    assert!(hub.recent_connect_sessions.is_empty());
+    assert!(hub.recent_peer_disconnects.is_empty());
+    assert_eq!(hub.connect_rate_limits.capacity(), 0);
+    assert_eq!(hub.udp_rate_limits.capacity(), 0);
+    assert_eq!(hub.tcp_probe_rate_limits.capacity(), 0);
+    assert_eq!(hub.wol_rate_limits.capacity(), 0);
+    assert_eq!(hub.wol_caller_rate_limits.capacity(), 0);
+    assert_eq!(hub.issued_relay_tokens.capacity(), 0);
+    assert_eq!(hub.recent_connect_sessions.capacity(), 0);
+    assert_eq!(hub.recent_peer_disconnects.capacity(), 0);
+    assert_eq!(
+        hub.pending_tcp_punch_count(),
+        1,
+        "non-expired front punch must survive while trailing expired punches are purged"
+    );
+    assert!(
+        hub.is_peer_connected(&live_id),
+        "cleanup_stale_state_at must never touch live peers"
+    );
+
+    // Expire the remaining punch and confirm clean purge to 0.
+    let reclaimed_last = hub.cleanup_stale_state_at(base + Duration::from_secs(700));
+    assert_eq!(reclaimed_last, 1);
+    assert_eq!(hub.pending_tcp_punch_count(), 0);
+
+    drop(live_client);
+    hub.shutdown_all().await;
+    let _ = server_task.await;
+}

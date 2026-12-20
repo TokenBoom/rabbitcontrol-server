@@ -802,17 +802,186 @@ fn session_kick_seq_enforces_hard_cap_and_evicted_floor_dekker_watermark() {
 
     assert!(
         relay.session_kick_seq.len() <= 16_384,
-        "session_kick_seq must remain bounded by MAX_SESSION_KICK_SEQ_ENTRIES, got {}",
+        "session_kick_seq must remain bounded by MAX_KICK_SEQ_ENTRIES, got {}",
         relay.session_kick_seq.len()
     );
     assert!(
+        !relay.session_kick_seq.contains_key("sess-evict-0"),
+        "oldest session key must be deterministically evicted by monotonic seq"
+    );
+    let evicted_floor = relay
+        .evicted_session_kick_floor
+        .load(std::sync::atomic::Ordering::Acquire);
+    let latest_seq = relay.kick_seq.load(std::sync::atomic::Ordering::Acquire);
+    assert!(
+        evicted_floor > seq_before_first && evicted_floor < latest_seq,
+        "evicted_session_kick_floor ({evicted_floor}) must advance past {seq_before_first} without jumping to latest ({latest_seq})"
+    );
+    // Even though `sess-evict-0` was evicted by hard cap, `was_kicked_since` MUST still return
+    // true for any peer whose connect_kick_seq predates the evicted watermark.
+    assert!(relay.was_kicked_since("sess-evict-0", "111111111", "222222222", seq_before_first));
+    // Unrelated peers arriving after `evicted_floor` must NOT suffer false-positive kicks.
+    assert!(!relay.was_kicked_since("sess-unrelated", "333333333", "444444444", evicted_floor));
+}
+
+#[test]
+fn device_kick_seq_enforces_hard_cap_and_evicted_floor_dekker_watermark() {
+    let store = Arc::new(MemoryDeviceStore::new());
+    let ephemeral = Arc::new(MemoryEphemeralStore::new());
+    let relay = RelayServer::new(store, ephemeral, RelayConfig::default());
+
+    let seq_before_first = relay.kick_seq.load(std::sync::atomic::Ordering::Acquire);
+    assert_eq!(relay.kick_device_sessions("100000000"), 0);
+    for i in 1..16_500usize {
+        let _ = relay.kick_device_sessions(&format!("{:09}", 100_000_000 + i));
+    }
+
+    assert!(
+        relay.device_kick_seq.len() <= 16_384,
+        "device_kick_seq must remain bounded by MAX_KICK_SEQ_ENTRIES, got {}",
+        relay.device_kick_seq.len()
+    );
+    assert!(
+        !relay.device_kick_seq.contains_key("100000000"),
+        "oldest device key must be deterministically evicted by monotonic seq"
+    );
+    let evicted_floor = relay
+        .evicted_device_kick_floor
+        .load(std::sync::atomic::Ordering::Acquire);
+    let latest_seq = relay.kick_seq.load(std::sync::atomic::Ordering::Acquire);
+    assert!(
+        evicted_floor > seq_before_first && evicted_floor < latest_seq,
+        "evicted_device_kick_floor ({evicted_floor}) must advance past {seq_before_first} without jumping to latest ({latest_seq})"
+    );
+    // Even though `100000000` was evicted by hard cap, `was_kicked_since` MUST still return true
+    // for any peer whose connect_kick_seq predates the evicted device watermark.
+    assert!(relay.was_kicked_since("sess-other", "100000000", "222222222", seq_before_first));
+    // Unrelated peers arriving after `evicted_floor` must NOT suffer false-positive kicks.
+    assert!(!relay.was_kicked_since("sess-other", "333333333", "444444444", evicted_floor));
+}
+
+#[test]
+fn concurrent_device_kick_burst_across_hard_cap_never_misses_dekker_check() {
+    let store = Arc::new(MemoryDeviceStore::new());
+    let ephemeral = Arc::new(MemoryEphemeralStore::new());
+    let relay = Arc::new(RelayServer::new(store, ephemeral, RelayConfig::default()));
+
+    // Pre-seed near the hard cap and record an early kicked device.
+    let seq_before_victim = relay.kick_seq.load(std::sync::atomic::Ordering::Acquire);
+    let _ = relay.kick_device_sessions("500000000");
+    for i in 1..16_300usize {
+        let _ = relay.kick_device_sessions(&format!("{:09}", 500_000_000 + i));
+    }
+
+    let threads = 4usize;
+    let per_thread = 150usize;
+    let barrier = Arc::new(std::sync::Barrier::new(threads + 1));
+    let mut handles = Vec::with_capacity(threads + 1);
+
+    for t in 0..threads {
+        let r = Arc::clone(&relay);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for j in 0..per_thread {
+                let id = 600_000_000 + t * per_thread + j;
+                let _ = r.kick_device_sessions(&format!("{id:09}"));
+            }
+        }));
+    }
+
+    // Concurrent reader continuously checking `was_kicked_since` across eviction boundaries.
+    {
+        let r = Arc::clone(&relay);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for _ in 0..2_000 {
+                assert!(
+                    r.was_kicked_since("sess-check", "500000000", "222222222", seq_before_victim),
+                    "victim kicked before hard-cap eviction must never observe a TOCTOU miss"
+                );
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("concurrent kick thread must not panic");
+    }
+
+    assert!(!relay
+        .device_kick_pruning
+        .load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        relay.device_kick_seq.len() <= 16_384 + threads,
+        "single-flight eviction must keep map tightly bounded, got {}",
+        relay.device_kick_seq.len()
+    );
+    assert!(relay.was_kicked_since("sess-check", "500000000", "222222222", seq_before_victim));
+}
+
+#[test]
+fn cleanup_stale_state_at_prunes_expired_kick_seqs_without_advancing_evicted_floor() {
+    let store = Arc::new(MemoryDeviceStore::new());
+    let ephemeral = Arc::new(MemoryEphemeralStore::new());
+    let relay = RelayServer::new(store, ephemeral, RelayConfig::default());
+
+    for i in 0..128usize {
+        let _ = relay.kick_session(&format!("sess-ttl-{i}"));
+        let _ = relay.kick_device_sessions(&format!("{:09}", 200_000_000 + i));
+    }
+    assert_eq!(relay.session_kick_seq.len(), 128);
+    assert_eq!(relay.device_kick_seq.len(), 128);
+
+    // Before TTL expires, nothing is reclaimed.
+    let before_ttl = std::time::Instant::now() + Duration::from_secs(1);
+    assert_eq!(relay.cleanup_stale_state_at(before_ttl), 0);
+    assert_eq!(relay.session_kick_seq.len(), 128);
+    assert_eq!(relay.device_kick_seq.len(), 128);
+
+    // Past TTL, all entries are removed and maps shrink to zero without advancing evicted floors.
+    let after_ttl = std::time::Instant::now() + relay.kick_seq_ttl() + Duration::from_secs(1);
+    assert_eq!(relay.cleanup_stale_state_at(after_ttl), 256);
+    assert!(relay.session_kick_seq.is_empty());
+    assert!(relay.device_kick_seq.is_empty());
+    assert_eq!(relay.session_kick_seq.capacity(), 0);
+    assert_eq!(relay.device_kick_seq.capacity(), 0);
+    assert_eq!(
         relay
             .evicted_session_kick_floor
-            .load(std::sync::atomic::Ordering::Acquire)
-            > seq_before_first,
-        "evicted_session_kick_floor must advance when hard-cap eviction drops oldest entries"
+            .load(std::sync::atomic::Ordering::Acquire),
+        0
     );
-    // Even if `sess-evict-0` was evicted by hard cap, `was_kicked_since` MUST still return true
-    // for any peer whose connect_kick_seq predates the evicted watermark.
-    assert!(relay.was_kicked_since("sess-evict-0", "111111111", "222222222", seq_before_first));
+    assert_eq!(
+        relay
+            .evicted_device_kick_floor
+            .load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+}
+
+#[test]
+fn kick_seq_ttl_covers_full_handshake_and_pair_lifecycle_for_custom_timeouts() {
+    let store = Arc::new(MemoryDeviceStore::new());
+    let ephemeral = Arc::new(MemoryEphemeralStore::new());
+
+    let default_relay = RelayServer::new(
+        Arc::clone(&store) as Arc<dyn crate::store::DeviceStore>,
+        Arc::clone(&ephemeral) as Arc<dyn crate::ephemeral::EphemeralStore>,
+        RelayConfig::default(),
+    );
+    assert!(
+        default_relay.kick_seq_ttl() >= Duration::from_secs(120),
+        "default kick_seq_ttl must be at least 120s, got {:?}",
+        default_relay.kick_seq_ttl()
+    );
+
+    let long_cfg = RelayConfig {
+        handshake_timeout: Duration::from_secs(100),
+        pair_timeout: Duration::from_secs(100),
+        ..RelayConfig::default()
+    };
+    let long_relay = RelayServer::new(store, ephemeral, long_cfg);
+    // 3 * handshake_timeout (300s) + pair_timeout (100s) + 60s headroom = 460s.
+    assert_eq!(long_relay.kick_seq_ttl(), Duration::from_secs(460));
 }

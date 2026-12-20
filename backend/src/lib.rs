@@ -6,6 +6,7 @@ pub mod ephemeral;
 pub mod generated {
     pub mod error_codes;
 }
+pub mod mem;
 pub mod net;
 pub mod pki;
 pub mod relay;

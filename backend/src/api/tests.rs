@@ -717,3 +717,37 @@ async fn devices_hardware_metadata_roundtrip_across_register_bind_and_views() {
     assert_eq!(admin_dev.os_version, "macOS 15.2");
     assert_eq!(admin_dev.gpu_model, "Apple M3 Max");
 }
+
+#[test]
+fn auth_rate_limiter_cleanup_expired_at_reclaims_and_shrinks_without_weakening_active_windows() {
+    use std::time::Duration;
+
+    let limiter = AuthRateLimiter::new(2, 2, Duration::from_secs(60));
+    let ip: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+
+    // Exhaust the 2-request window for one active IP and email, plus populate 200 distinct keys.
+    assert!(limiter.check_ip(Some(ip)));
+    assert!(limiter.check_ip(Some(ip)));
+    assert!(!limiter.check_ip(Some(ip)));
+    assert!(limiter.check_email("active@example.com"));
+    assert!(limiter.check_email("active@example.com"));
+    assert!(!limiter.check_email("active@example.com"));
+
+    for i in 0..200u16 {
+        let scan_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, (i % 250) as u8));
+        let _ = limiter.check_ip(Some(scan_ip));
+        let _ = limiter.check_email(&format!("scanner-{i}@example.com"));
+    }
+
+    // Before the window elapses, nothing is reclaimed and the active limits remain enforced.
+    let mid_window = std::time::Instant::now() + Duration::from_secs(10);
+    assert_eq!(limiter.cleanup_expired_at(mid_window), 0);
+    assert!(!limiter.check_ip(Some(ip)));
+    assert!(!limiter.check_email("active@example.com"));
+
+    // Past the window, every expired key is reclaimed and both backing maps shrink to zero.
+    let after_window = std::time::Instant::now() + Duration::from_secs(65);
+    let reclaimed = limiter.cleanup_expired_at(after_window);
+    assert_eq!(reclaimed, 201 + 201);
+    assert_eq!(limiter.tracked_capacities(), (0, 0));
+}

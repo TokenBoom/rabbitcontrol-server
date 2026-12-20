@@ -102,11 +102,12 @@ impl CopyBufPool {
         }
     }
 
-    /// Reclaim all idle pooled 64 KiB buffers when no `get()` occurred since the previous sweep.
+    /// Reclaim all idle pooled 64 KiB buffers when no `get()` occurred since the previous sweep,
+    /// returning `(freed_buffers, was_active_since_last_sweep)`.
     /// Buffers are dropped outside the shard mutexes to avoid stalling concurrent callers.
-    pub(super) fn shrink_idle(&self) -> usize {
+    pub(super) fn shrink_idle_with_activity(&self) -> (usize, bool) {
         if self.active.swap(false, Ordering::AcqRel) {
-            return 0;
+            return (0, true);
         }
         let mut freed = 0usize;
         for shard in &self.shards {
@@ -119,14 +120,27 @@ impl CopyBufPool {
             };
             drop(drained);
         }
-        freed
+        (freed, false)
+    }
+
+    /// Reclaim all idle pooled 64 KiB buffers when no `get()` occurred since the previous sweep.
+    /// Buffers are dropped outside the shard mutexes to avoid stalling concurrent callers.
+    #[cfg(test)]
+    pub(super) fn shrink_idle(&self) -> usize {
+        self.shrink_idle_with_activity().0
     }
 }
 
 /// Periodically reclaim idle buffers from the global relay copy buffer pool (up to 8 MiB)
 /// when no relay userspace copy activity occurred since the previous sweep.
 pub fn shrink_idle_copy_pool() -> usize {
-    COPY_BUF_POOL.shrink_idle()
+    COPY_BUF_POOL.shrink_idle_with_activity().0
+}
+
+/// Same as [`shrink_idle_copy_pool`], also reporting whether any userspace copy buffer was
+/// borrowed since the previous sweep so callers can coordinate idle allocator reclamation.
+pub fn shrink_idle_copy_pool_with_activity() -> (usize, bool) {
+    COPY_BUF_POOL.shrink_idle_with_activity()
 }
 
 pub(super) struct PooledBuf<'a> {

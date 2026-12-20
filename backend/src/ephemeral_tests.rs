@@ -598,3 +598,49 @@ fn redis_extra_v4_mget_parsing_dedups_filters_expired_and_tolerates_corruption()
         ]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn memory_ephemeral_cleanup_expired_shrinks_sparse_tables_after_expiry() {
+    let store = MemoryEphemeralStore::new();
+    let ttl = Duration::from_secs(30);
+
+    for i in 0..256usize {
+        let did = format!("{:09}", 800_000_000 + i);
+        store.set_online(&did, ttl).await.unwrap();
+        let addr = SocketAddr::from(([203, 0, 113, (i % 250) as u8], 40_000 + (i as u16)));
+        store.set_public_udp(&did, addr, ttl).await.unwrap();
+        store
+            .put_relay_token(
+                &format!("tok-{i}"),
+                RelayTokenRecord {
+                    session_id: format!("sess-{i}"),
+                    host_id: did.clone(),
+                    client_id: "999999999".to_string(),
+                },
+                ttl,
+            )
+            .await
+            .unwrap();
+        store
+            .revoke_cert_serial(&format!("serial-{i:08x}"), ttl)
+            .await
+            .unwrap();
+    }
+
+    assert!(store.online.capacity() >= 256);
+    assert!(store.public_udp.capacity() >= 256);
+    assert!(store.relay_tokens.capacity() >= 256);
+    assert!(store.revoked_certs.capacity() >= 256);
+
+    tokio::time::advance(Duration::from_secs(31)).await;
+    store.cleanup_expired();
+
+    assert!(store.online.is_empty());
+    assert!(store.public_udp.is_empty());
+    assert!(store.relay_tokens.is_empty());
+    assert!(store.revoked_certs.is_empty());
+    assert_eq!(store.online.capacity(), 0);
+    assert_eq!(store.public_udp.capacity(), 0);
+    assert_eq!(store.relay_tokens.capacity(), 0);
+    assert_eq!(store.revoked_certs.capacity(), 0);
+}
