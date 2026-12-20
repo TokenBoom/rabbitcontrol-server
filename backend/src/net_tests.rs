@@ -213,3 +213,33 @@ async fn bind_tcp_listener_applies_high_backlog_capped_by_somaxconn() {
     );
     drop(listener);
 }
+
+#[tokio::test]
+async fn configure_tcp_keepalive_and_nodelay_enables_socket_options() {
+    let listener =
+        bind_tcp_listener("127.0.0.1:0".parse().unwrap(), DEFAULT_TCP_LISTEN_BACKLOG).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+    let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (server, peer) = accept.await.unwrap();
+
+    configure_tcp_keepalive_and_nodelay(
+        &server,
+        peer,
+        HTTPS_TCP_KEEPALIVE_TIME,
+        HTTPS_TCP_KEEPALIVE_INTERVAL,
+        HTTPS_TCP_KEEPALIVE_RETRIES,
+        "test",
+    );
+
+    let sock = socket2::SockRef::from(&server);
+    assert!(
+        sock.tcp_nodelay().unwrap(),
+        "TCP_NODELAY must be enabled on tuned sockets"
+    );
+    assert!(
+        sock.keepalive().unwrap(),
+        "SO_KEEPALIVE must be enabled on tuned sockets"
+    );
+    drop(client);
+}

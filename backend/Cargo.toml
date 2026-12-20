@@ -1,6 +1,6 @@
 [package]
 name = "rc-server"
-version = "0.1.14"
+version = "0.1.15"
 edition = "2021"
 description = "RabbitControl Rust Rendezvous, Zero-Copy TCP Relay, and Admin API Server"
 
@@ -25,8 +25,12 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-socket2 = "0.6"
-mimalloc = { version = "0.1", default-features = false }
+socket2 = { version = "0.6", features = ["all"] }
+# Use mimalloc v2 + no_thp instead of default v3: libmimalloc-sys 0.1.49 enables
+# MI_ENABLE_LARGE_PAGES=1 in v3 (packing 64KiB-512KiB buffers into 4MiB shared
+# large pages where one live block pins the entire 4MiB span), while v2 uses
+# exact spans with 10ms MADV_DONTNEED purge and avoids THP RSS inflation.
+mimalloc = { version = "0.1", default-features = false, features = ["v2", "no_thp"] }
 async-trait = "0.1"
 thiserror = "2"
 argon2 = "0.5"

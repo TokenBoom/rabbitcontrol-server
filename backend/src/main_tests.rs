@@ -403,3 +403,52 @@ fn resolve_config_handles_udp_probe_alt_ip_validation_and_formatting() {
         );
     }
 }
+
+#[test]
+fn signaling_tls13_server_config_disables_early_data_and_resumes() {
+    let pki = PkiAuthority::generate_ephemeral().unwrap();
+    let server_cert = pki.issue_default_server_tls_cert(None, &[]).unwrap();
+    let server_cfg =
+        build_tls13_server_config(&server_cert.cert_der, &server_cert.key_pkcs8_der).unwrap();
+    assert_eq!(server_cfg.max_early_data_size, 0);
+    assert!(server_cfg.ticketer.enabled());
+
+    let client_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(pki.root_cert_store().unwrap())
+        .with_no_client_auth(),
+    );
+
+    let run = || {
+        let mut c =
+            rustls::ClientConnection::new(Arc::clone(&client_cfg), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut s = rustls::ServerConnection::new(Arc::clone(&server_cfg)).unwrap();
+        let mut buf = Vec::new();
+        for _ in 0..8 {
+            buf.clear();
+            c.write_tls(&mut buf).unwrap();
+            if !buf.is_empty() {
+                s.read_tls(&mut &buf[..]).unwrap();
+                s.process_new_packets().unwrap();
+            }
+            buf.clear();
+            s.write_tls(&mut buf).unwrap();
+            if !buf.is_empty() {
+                c.read_tls(&mut &buf[..]).unwrap();
+                c.process_new_packets().unwrap();
+            }
+        }
+        (c, s)
+    };
+
+    let (c1, _) = run();
+    assert_eq!(c1.handshake_kind(), Some(rustls::HandshakeKind::Full));
+    let (c2, s2) = run();
+    assert_eq!(c2.handshake_kind(), Some(rustls::HandshakeKind::Resumed));
+    assert_eq!(s2.handshake_kind(), Some(rustls::HandshakeKind::Resumed));
+}

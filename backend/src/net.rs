@@ -1,14 +1,55 @@
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-use tokio::net::{TcpListener, UdpSocket};
-use tracing::warn;
+use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, TcpKeepalive, Type};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tracing::{debug, warn};
 
 /// Default TCP listen backlog (breaks std/mio's hardcoded 128 cap so burst
 /// connection spikes are absorbed cleanly without SYN retransmission stalls;
 /// clamped by kernel `somaxconn`).
 pub const DEFAULT_TCP_LISTEN_BACKLOG: u32 = 4096;
+
+/// Maximum number of already-queued TCP connections drained per accept loop wakeup
+/// to prevent accept-task starvation during reconnect storms.
+pub const ACCEPT_BURST_CAP: usize = 32;
+
+/// Default TCP keepalive settings for HTTPS API connections.
+pub const HTTPS_TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
+pub const HTTPS_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub const HTTPS_TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+/// Configure `TCP_NODELAY` and `SO_KEEPALIVE` with explicit idle/interval parameters on an
+/// accepted TCP socket. Always sets `with_interval` (not only on Linux/macOS) so Windows
+/// `SIO_KEEPALIVE_VALS` never receives an implicit 0 ms interval.
+pub fn configure_tcp_keepalive_and_nodelay(
+    stream: &TcpStream,
+    peer_addr: SocketAddr,
+    idle: Duration,
+    interval: Duration,
+    #[allow(unused_variables)] retries: u32,
+    label: &'static str,
+) {
+    let sock = SockRef::from(stream);
+    if let Err(err) = sock.set_tcp_nodelay(true) {
+        debug!(%peer_addr, error = %err, socket = label, "failed to set TCP_NODELAY");
+    }
+    if let Err(err) = sock.set_keepalive(true) {
+        debug!(%peer_addr, error = %err, socket = label, "failed to set SO_KEEPALIVE");
+    }
+    let keepalive = TcpKeepalive::new().with_time(idle).with_interval(interval);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let keepalive = keepalive.with_retries(retries);
+    if let Err(err) = sock.set_tcp_keepalive(&keepalive) {
+        debug!(
+            %peer_addr,
+            error = %err,
+            socket = label,
+            "failed to configure TCP keepalive parameters"
+        );
+    }
+}
 
 /// Bind a TCP listener on `addr` with an explicit kernel listen `backlog`.
 ///

@@ -4,7 +4,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
@@ -26,27 +25,18 @@ use super::types::{
 use super::validation::{check_sliding_window_rate_limit, validate_ascii_token};
 
 const SIGNAL_TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SIGNAL_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SIGNAL_TCP_KEEPALIVE_RETRIES: u32 = 3;
 
 fn tune_signal_socket(stream: &TcpStream, peer_addr: SocketAddr) {
-    let sock = SockRef::from(stream);
-    if let Err(err) = sock.set_tcp_nodelay(true) {
-        debug!(%peer_addr, error = %err, "failed to set TCP_NODELAY on signaling socket");
-    }
-    if let Err(err) = sock.set_keepalive(true) {
-        debug!(%peer_addr, error = %err, "failed to set SO_KEEPALIVE on signaling socket");
-    }
-    let keepalive = TcpKeepalive::new().with_time(SIGNAL_TCP_KEEPALIVE_TIME);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let keepalive = keepalive
-        .with_interval(SIGNAL_TCP_KEEPALIVE_INTERVAL)
-        .with_retries(SIGNAL_TCP_KEEPALIVE_RETRIES);
-    if let Err(err) = sock.set_tcp_keepalive(&keepalive) {
-        debug!(%peer_addr, error = %err, "failed to configure TCP keepalive on signaling socket");
-    }
+    crate::net::configure_tcp_keepalive_and_nodelay(
+        stream,
+        peer_addr,
+        SIGNAL_TCP_KEEPALIVE_TIME,
+        SIGNAL_TCP_KEEPALIVE_INTERVAL,
+        SIGNAL_TCP_KEEPALIVE_RETRIES,
+        "signaling",
+    );
 }
 
 struct PeerLoopCtx<'a> {
@@ -182,35 +172,99 @@ impl SignalHub {
                 }
             };
 
-            let hub = Arc::clone(&self);
-            let task_guard = SignalTaskGuard::enter(Arc::clone(&self));
-            let tls_acceptor = tls_acceptor.clone();
-            tokio::spawn(async move {
-                let _task_guard = task_guard;
-                tune_signal_socket(&stream, peer_addr);
-                if let Some(acceptor) = tls_acceptor {
-                    let tls_res = tokio::select! {
-                        biased;
-                        _ = hub.shutdown.cancelled() => return,
-                        res = tokio::time::timeout(hub.config.handshake_timeout, acceptor.accept(stream)) => res,
-                    };
-                    match tls_res {
-                        Ok(Ok(tls_stream)) => {
-                            hub.handle_stream_connection_inner(tls_stream, peer_addr, Some(permit))
+            let spawn_conn = |stream: TcpStream,
+                              peer_addr: SocketAddr,
+                              permit: OwnedSemaphorePermit| {
+                let hub = Arc::clone(&self);
+                let task_guard = SignalTaskGuard::enter(Arc::clone(&self));
+                let tls_acceptor = tls_acceptor.clone();
+                tokio::spawn(async move {
+                    let _task_guard = task_guard;
+                    tune_signal_socket(&stream, peer_addr);
+                    if let Some(acceptor) = tls_acceptor {
+                        let tls_res = tokio::select! {
+                            biased;
+                            _ = hub.shutdown.cancelled() => return,
+                            res = tokio::time::timeout(hub.config.handshake_timeout, acceptor.accept(stream)) => res,
+                        };
+                        match tls_res {
+                            Ok(Ok(tls_stream)) => {
+                                hub.handle_stream_connection_inner(
+                                    tls_stream,
+                                    peer_addr,
+                                    Some(permit),
+                                )
                                 .await;
+                            }
+                            Ok(Err(err)) => {
+                                debug!(%peer_addr, error = %err, "signaling TLS handshake failed");
+                            }
+                            Err(_) => {
+                                debug!(%peer_addr, "signaling TLS handshake timed out");
+                            }
                         }
-                        Ok(Err(err)) => {
-                            debug!(%peer_addr, error = %err, "signaling TLS handshake failed");
-                        }
-                        Err(_) => {
-                            debug!(%peer_addr, "signaling TLS handshake timed out");
-                        }
+                    } else {
+                        hub.handle_stream_connection_inner(stream, peer_addr, Some(permit))
+                            .await;
                     }
-                } else {
-                    hub.handle_stream_connection_inner(stream, peer_addr, Some(permit))
-                        .await;
+                });
+            };
+
+            spawn_conn(stream, peer_addr, permit);
+
+            // Drain up to ACCEPT_BURST_CAP - 1 additional already-queued connections per wakeup
+            // (absorbing reconnect storms without starving the accept loop) while acquiring a
+            // semaphore permit before every non-blocking poll_accept.
+            for _ in 1..crate::net::ACCEPT_BURST_CAP {
+                if self.shutdown.is_cancelled() {
+                    return Ok(());
                 }
-            });
+                let ext_done = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(external_shutdown.as_mut(), cx).is_ready(),
+                    )
+                })
+                .await;
+                if ext_done {
+                    return Ok(());
+                }
+                let Ok(burst_permit) = self.conn_semaphore.clone().try_acquire_owned() else {
+                    break;
+                };
+                let next = std::future::poll_fn(|cx| match listener.poll_accept(cx) {
+                    std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                    std::task::Poll::Pending => std::task::Poll::Ready(None),
+                })
+                .await;
+                match next {
+                    Some(Ok((s2, p2))) => spawn_conn(s2, p2, burst_permit),
+                    Some(Err(err))
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        drop(burst_permit);
+                    }
+                    Some(Err(err)) => {
+                        drop(burst_permit);
+                        warn!(error = %err, "TCP signaling accept error; backing off 50ms");
+                        tokio::select! {
+                            biased;
+                            _ = &mut server_shutdown => return Ok(()),
+                            _ = &mut external_shutdown => return Ok(()),
+                            _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                        }
+                        break;
+                    }
+                    None => {
+                        drop(burst_permit);
+                        break;
+                    }
+                }
+            }
         }
     }
 

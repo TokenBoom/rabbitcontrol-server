@@ -229,62 +229,120 @@ pub async fn serve_https(
             }
             Err(err) => {
                 warn!(error = %err, "HTTPS accept error; backing off 50ms");
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::select! {
+                    biased;
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow_and_update() {
+                            return Ok(());
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
                 continue;
             }
         };
 
-        let acceptor = acceptor.clone();
-        let builder = builder.clone();
-        let app = app.clone();
-        let mut conn_shutdown = shutdown.clone();
+        let spawn_https_conn =
+            |tcp_stream: tokio::net::TcpStream,
+             peer_addr: SocketAddr,
+             mut conn_shutdown: watch::Receiver<bool>| {
+                crate::net::configure_tcp_keepalive_and_nodelay(
+                    &tcp_stream,
+                    peer_addr,
+                    crate::net::HTTPS_TCP_KEEPALIVE_TIME,
+                    crate::net::HTTPS_TCP_KEEPALIVE_INTERVAL,
+                    crate::net::HTTPS_TCP_KEEPALIVE_RETRIES,
+                    "https",
+                );
+                let acceptor = acceptor.clone();
+                let builder = builder.clone();
+                let app = app.clone();
 
-        tokio::spawn(async move {
-            let tls_res =
-                tokio::time::timeout(HTTPS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream)).await;
-            let tls_stream = match tls_res {
-                Ok(Ok(s)) => s,
-                Ok(Err(err)) => {
-                    debug!(%peer_addr, error = %err, "HTTPS TLS handshake failed");
-                    return;
-                }
-                Err(_) => {
-                    debug!(%peer_addr, "HTTPS TLS handshake timed out");
-                    return;
-                }
-            };
+                tokio::spawn(async move {
+                    let tls_res =
+                        tokio::time::timeout(HTTPS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream))
+                            .await;
+                    let tls_stream = match tls_res {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(err)) => {
+                            debug!(%peer_addr, error = %err, "HTTPS TLS handshake failed");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(%peer_addr, "HTTPS TLS handshake timed out");
+                            return;
+                        }
+                    };
 
-            let svc = TowerToHyperService::new(app.map_request(
-                move |mut req: hyper::Request<hyper::body::Incoming>| {
-                    req.extensions_mut().insert(ConnectInfo(peer_addr));
-                    req
-                },
-            ));
-            let io = TokioIo::new(tls_stream);
-            let conn = builder.serve_connection_with_upgrades(io, svc);
-            tokio::pin!(conn);
+                    let svc = TowerToHyperService::new(app.map_request(
+                        move |mut req: hyper::Request<hyper::body::Incoming>| {
+                            req.extensions_mut().insert(ConnectInfo(peer_addr));
+                            req
+                        },
+                    ));
+                    let io = TokioIo::new(tls_stream);
+                    let conn = builder.serve_connection_with_upgrades(io, svc);
+                    tokio::pin!(conn);
 
-            tokio::select! {
-                res = conn.as_mut() => {
-                    if let Err(err) = res {
-                        debug!(%peer_addr, error = %err, "HTTPS connection ended with error");
-                    }
-                }
-                _ = async {
-                    if *conn_shutdown.borrow_and_update() {
-                        return;
-                    }
-                    while conn_shutdown.changed().await.is_ok() {
-                        if *conn_shutdown.borrow_and_update() {
-                            break;
+                    tokio::select! {
+                        res = conn.as_mut() => {
+                            if let Err(err) = res {
+                                debug!(%peer_addr, error = %err, "HTTPS connection ended with error");
+                            }
+                        }
+                        _ = async {
+                            if *conn_shutdown.borrow_and_update() {
+                                return;
+                            }
+                            while conn_shutdown.changed().await.is_ok() {
+                                if *conn_shutdown.borrow_and_update() {
+                                    break;
+                                }
+                            }
+                        } => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
                         }
                     }
-                } => {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
-                }
+                });
+            };
+
+        spawn_https_conn(tcp_stream, peer_addr, shutdown.clone());
+
+        for _ in 1..crate::net::ACCEPT_BURST_CAP {
+            if shutdown.has_changed().is_err() || *shutdown.borrow_and_update() {
+                return Ok(());
             }
-        });
+            let next = std::future::poll_fn(|cx| match listener.poll_accept(cx) {
+                std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            })
+            .await;
+            match next {
+                Some(Ok((s2, p2))) => spawn_https_conn(s2, p2, shutdown.clone()),
+                Some(Err(err))
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Some(Err(err)) => {
+                    warn!(error = %err, "HTTPS accept error; backing off 50ms");
+                    tokio::select! {
+                        biased;
+                        res = shutdown.changed() => {
+                            if res.is_err() || *shutdown.borrow_and_update() {
+                                return Ok(());
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                    break;
+                }
+                None => break,
+            }
+        }
     }
 }
 

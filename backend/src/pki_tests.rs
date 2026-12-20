@@ -197,3 +197,104 @@ fn tampered_csr_is_rejected() {
         .unwrap_err();
     assert!(matches!(err, PkiError::InvalidCsr(_)));
 }
+
+#[test]
+fn server_tls_config_disables_early_data_and_supports_mtls_session_resumption() {
+    let pki = PkiAuthority::generate_ephemeral().unwrap();
+    let server_cert = pki.issue_default_server_tls_cert(None, &[]).unwrap();
+
+    let https_cfg = pki.build_server_tls_config(&server_cert, false).unwrap();
+    assert_eq!(https_cfg.max_early_data_size, 0);
+    assert!(https_cfg.ticketer.enabled());
+
+    let mtls_cfg = pki.build_server_tls_config(&server_cert, true).unwrap();
+    assert_eq!(mtls_cfg.max_early_data_size, 0);
+    assert!(mtls_cfg.ticketer.enabled());
+
+    let user_id = Uuid::new_v4();
+    let dev_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let csr = CertificateParams::new(Vec::<String>::new())
+        .unwrap()
+        .serialize_request(&dev_key)
+        .unwrap();
+    let dev_cert = pki
+        .issue_device_cert(csr.der(), user_id, "987654321")
+        .unwrap();
+
+    let client_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(pki.root_cert_store().unwrap())
+        .with_client_auth_cert(
+            vec![CertificateDer::from(dev_cert.cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(dev_key.serialize_der())),
+        )
+        .unwrap(),
+    );
+
+    let run_handshake = || {
+        let mut client_conn =
+            rustls::ClientConnection::new(Arc::clone(&client_cfg), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut server_conn = rustls::ServerConnection::new(Arc::clone(&mtls_cfg)).unwrap();
+
+        let mut buf = Vec::new();
+        // Drive both handshake completion and post-handshake NewSessionTicket delivery.
+        for _ in 0..8 {
+            buf.clear();
+            client_conn.write_tls(&mut buf).unwrap();
+            if !buf.is_empty() {
+                server_conn.read_tls(&mut &buf[..]).unwrap();
+                server_conn.process_new_packets().unwrap();
+            }
+            buf.clear();
+            server_conn.write_tls(&mut buf).unwrap();
+            if !buf.is_empty() {
+                client_conn.read_tls(&mut &buf[..]).unwrap();
+                client_conn.process_new_packets().unwrap();
+            }
+        }
+        assert!(!client_conn.is_handshaking());
+        assert!(!server_conn.is_handshaking());
+        (client_conn, server_conn)
+    };
+
+    let (first_client, first_server) = run_handshake();
+    assert_eq!(
+        first_client.handshake_kind(),
+        Some(rustls::HandshakeKind::Full)
+    );
+    let first_peer = parse_peer_cert_identity(
+        first_server
+            .peer_certificates()
+            .expect("first mTLS handshake peer cert")[0]
+            .as_ref(),
+    )
+    .unwrap();
+    assert_eq!(first_peer.user_id, user_id);
+    assert_eq!(first_peer.device_id, "987654321");
+
+    // Second connection reuses the stateless server ticket (1-RTT PSK resumption) AND still
+    // exposes the authenticated peer certificate for revocation/identity checks.
+    let (second_client, second_server) = run_handshake();
+    assert_eq!(
+        second_client.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    );
+    assert_eq!(
+        second_server.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    );
+    let resumed_peer = parse_peer_cert_identity(
+        second_server
+            .peer_certificates()
+            .expect("resumed mTLS handshake must preserve peer cert")[0]
+            .as_ref(),
+    )
+    .unwrap();
+    assert_eq!(resumed_peer.user_id, user_id);
+    assert_eq!(resumed_peer.device_id, "987654321");
+}

@@ -1077,3 +1077,100 @@ async fn mtls_waiting_peer_close_notify_releases_pending_immediately_and_preserv
     relay.shutdown_all().await;
     let _ = server_task.await;
 }
+
+#[test]
+fn copy_buf_pool_shrink_idle_reclaims_only_after_quiet_interval() {
+    let pool = CopyBufPool::new();
+    assert_eq!(pool_pooled_count(&pool), 0);
+    assert_eq!(pool.shrink_idle(), 0);
+
+    // Populate multiple shards and return all buffers to the idle pool.
+    let mut held = Vec::new();
+    for _ in 0..(COPY_POOL_SHARDS * 2) {
+        held.push(pool.get());
+    }
+    let live_buf = held.pop().expect("held buffer");
+    drop(held);
+    let cached = pool_pooled_count(&pool);
+    assert_eq!(cached, COPY_POOL_SHARDS * 2 - 1);
+
+    // First sweep observes recent `get()` activity, resets the active flag, and keeps warm buffers.
+    assert_eq!(pool.shrink_idle(), 0);
+    assert_eq!(pool_pooled_count(&pool), cached);
+
+    // Second sweep after a quiet interval reclaims idle buffers without disturbing the live borrow.
+    assert_eq!(pool.shrink_idle(), cached);
+    assert_eq!(pool_pooled_count(&pool), 0);
+    assert_eq!(pool.live.load(Ordering::SeqCst), 1);
+
+    // Dropping the live borrow returns it to the pool without marking `active`; the next quiet
+    // sweep reclaims it cleanly.
+    drop(live_buf);
+    assert_eq!(pool_pooled_count(&pool), 1);
+    assert_eq!(pool.shrink_idle(), 1);
+    assert_eq!(pool_pooled_count(&pool), 0);
+
+    // Subsequent sweep on an empty pool is a no-op and new borrows continue working cleanly.
+    assert_eq!(pool.shrink_idle(), 0);
+    let fresh = pool.get();
+    drop(fresh);
+    assert_eq!(pool_pooled_count(&pool), 1);
+    assert_eq!(pool.shrink_idle(), 0);
+    assert_eq!(pool.shrink_idle(), 1);
+    assert_eq!(pool_pooled_count(&pool), 0);
+}
+
+#[tokio::test]
+async fn relay_batch_accept_handles_concurrent_burst_and_releases_permits() {
+    let store = Arc::new(MemoryDeviceStore::new());
+    let ephemeral = Arc::new(MemoryEphemeralStore::new());
+    let relay = Arc::new(RelayServer::new(
+        store,
+        ephemeral.clone(),
+        RelayConfig::default(),
+    ));
+
+    // Queue 40 simultaneous connections (> ACCEPT_BURST_CAP = 32) that each complete a
+    // fast rejected handshake, proving multi-wave batch accept accepts all of them without
+    // stalling and drains all semaphore permits/tasks back to 0.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(relay.clone().serve_on_listener(listener));
+
+    let burst = crate::net::ACCEPT_BURST_CAP + 8;
+    let mut joins = Vec::with_capacity(burst);
+    for i in 0..burst {
+        joins.push(tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let tok = format!("nonexistent-burst-tok-{i}");
+            s.write_all(&encode_relay_handshake(ROLE_HOST, &tok).unwrap())
+                .await
+                .unwrap();
+            let mut reply = [0u8; 1];
+            s.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[0], crate::relay::REPLY_ERR);
+        }));
+    }
+
+    for j in joins {
+        tokio::time::timeout(Duration::from_secs(5), j)
+            .await
+            .expect("burst connection must not stall")
+            .unwrap();
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while relay.in_flight_tasks.load(Ordering::Acquire) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all burst relay tasks must drain");
+
+    relay.shutdown_all().await;
+    let _ = server_task.await;
+    assert_eq!(
+        relay.conn_semaphore.available_permits(),
+        RelayConfig::default().max_connections
+    );
+}

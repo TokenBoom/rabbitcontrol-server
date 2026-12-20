@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use socket2::{SockRef, TcpKeepalive};
+use socket2::SockRef;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -34,9 +34,7 @@ pub(super) const MAX_PENDING_PREFETCH_BYTES: usize = 4096;
 #[cfg(not(target_os = "linux"))]
 const SOCKET_BUF_SIZE: usize = 512 * 1024;
 const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 const TCP_KEEPALIVE_RETRIES: u32 = 3;
 
 #[derive(Debug, Error)]
@@ -299,21 +297,14 @@ pub(super) async fn is_relay_stream_disconnected(
 }
 
 pub(super) fn tune_socket(stream: &TcpStream, peer_addr: SocketAddr) {
-    let sock = SockRef::from(stream);
-    if let Err(err) = sock.set_tcp_nodelay(true) {
-        debug!(%peer_addr, error = %err, "failed to set TCP_NODELAY on relay socket");
-    }
-    if let Err(err) = sock.set_keepalive(true) {
-        debug!(%peer_addr, error = %err, "failed to set SO_KEEPALIVE on relay socket");
-    }
-    let keepalive = TcpKeepalive::new().with_time(TCP_KEEPALIVE_TIME);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let keepalive = keepalive
-        .with_interval(TCP_KEEPALIVE_INTERVAL)
-        .with_retries(TCP_KEEPALIVE_RETRIES);
-    if let Err(err) = sock.set_tcp_keepalive(&keepalive) {
-        debug!(%peer_addr, error = %err, "failed to configure TCP keepalive parameters");
-    }
+    crate::net::configure_tcp_keepalive_and_nodelay(
+        stream,
+        peer_addr,
+        TCP_KEEPALIVE_TIME,
+        TCP_KEEPALIVE_INTERVAL,
+        TCP_KEEPALIVE_RETRIES,
+        "relay",
+    );
     // On Linux, skip fixed SO_RCVBUF/SO_SNDBUF so kernel TCP autotuning stays enabled, and set
     // TCP_NOTSENT_LOWAT=256KiB so mandatory mTLS userspace copy does not accumulate multi-MiB
     // unsent video queues inside the kernel socket buffer.
@@ -332,6 +323,7 @@ pub(super) fn tune_socket(stream: &TcpStream, peer_addr: SocketAddr) {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let sock = SockRef::from(stream);
         if let Err(err) = sock.set_recv_buffer_size(SOCKET_BUF_SIZE) {
             debug!(%peer_addr, error = %err, "failed to set SO_RCVBUF on relay socket");
         }

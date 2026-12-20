@@ -11,7 +11,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use rc_server::api::{self, AdvertisedEndpoints, AppState, AuthRateLimiter};
@@ -35,6 +35,7 @@ const DEFAULT_SIGNAL_ADDR: &str = "[::]:21116";
 const DEFAULT_RELAY_ADDR: &str = "[::]:21117";
 const DEFAULT_LOG_FILTER: &str = "info,rc_server=info,tower_http=info";
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const COPY_POOL_SHRINK_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -445,13 +446,14 @@ fn build_tls13_server_config(
     key_pkcs8_der: &[u8],
 ) -> Result<Arc<ServerConfig>, rustls::Error> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = ServerConfig::builder_with_provider(provider)
+    let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(cert_der.to_vec())],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8_der.to_vec())),
         )?;
+    rc_server::pki::configure_server_tls_session_resumption(&mut cfg);
     Ok(Arc::new(cfg))
 }
 
@@ -500,8 +502,23 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Run `async_main` on the Tokio worker pool rather than directly on the `block_on` main
+    // thread so mimalloc does not accumulate long-lived cross-thread freed spans on an
+    // unscheduled main thread heap.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        tokio::spawn(async_main()).await.map_err(
+            |err| -> Box<dyn std::error::Error + Send + Sync> {
+                Box::new(std::io::Error::other(format!("main task failed: {err}")))
+            },
+        )?
+    })
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let log_filter = resolve_log_filter(|k| std::env::var(k).ok());
@@ -732,6 +749,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // 6. Spawn all listeners into a tracked JoinSet so any fatal exit triggers coordinated shutdown.
+    let mut copy_pool_shrink_task = Some({
+        let shrink_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let shutdown_fut = wait_for_watch_shutdown(shrink_shutdown);
+            tokio::pin!(shutdown_fut);
+            let mut ticker = tokio::time::interval(COPY_POOL_SHRINK_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_fut => break,
+                    _ = ticker.tick() => {
+                        let freed = rc_server::relay::shrink_idle_copy_pool();
+                        if freed > 0 {
+                            debug!(
+                                freed_buffers = freed,
+                                freed_kib = freed * 64,
+                                "reclaimed idle relay copy buffers"
+                            );
+                        }
+                    }
+                }
+            }
+        })
+    });
+
     let mut listeners: JoinSet<(&'static str, std::io::Result<()>)> = JoinSet::new();
 
     {
@@ -889,8 +933,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let drain_cleanup = async {
-            if let Some(handle) = cleanup_task.take() {
+            if let Some(handle) = cleanup_task.as_mut() {
                 let _ = handle.await;
+                cleanup_task = None;
+            }
+            if let Some(handle) = copy_pool_shrink_task.as_mut() {
+                let _ = handle.await;
+                copy_pool_shrink_task = None;
             }
         };
 
@@ -917,6 +966,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             listeners.abort_all();
             if let Some(handle) = cleanup_task.take() {
+                handle.abort();
+            }
+            if let Some(handle) = copy_pool_shrink_task.take() {
                 handle.abort();
             }
         }

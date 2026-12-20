@@ -12,7 +12,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use copy::copy_bidirectional_userspace;
+pub use copy::{copy_bidirectional_userspace, shrink_idle_copy_pool};
 pub use server::RelayServer;
 pub use types::{
     encode_relay_handshake, CancellationFlag, RelayConfig, RelayError, RelaySessionInfo,

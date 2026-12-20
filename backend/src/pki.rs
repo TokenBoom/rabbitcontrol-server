@@ -385,6 +385,21 @@ pub struct PkiAuthority {
     ca_key: KeyPair,
 }
 
+/// Configure stateless TLS 1.3 session tickets for 1-RTT PSK resumption while keeping
+/// 0-RTT early data permanently disabled (prevents replay attacks on signaling/relay/API).
+pub fn configure_server_tls_session_resumption(cfg: &mut ServerConfig) {
+    match rustls::crypto::ring::Ticketer::new() {
+        Ok(ticketer) => cfg.ticketer = ticketer,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to initialize stateless TLS ticketer; falling back to default session cache"
+            );
+        }
+    }
+    cfg.max_early_data_size = 0;
+}
+
 impl PkiAuthority {
     /// Load the Root CA from `pki_ca` or atomically generate and persist a 10-year ECDSA P-256 CA.
     pub async fn load_or_create(store: &dyn PkiStore) -> Result<Self, PkiError> {
@@ -563,7 +578,8 @@ impl PkiAuthority {
         let cert_chain = vec![CertificateDer::from(server_cert.cert_der.clone())];
         let key_der =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_cert.key_pkcs8_der.clone()));
-        let cfg = builder.with_single_cert(cert_chain, key_der)?;
+        let mut cfg = builder.with_single_cert(cert_chain, key_der)?;
+        configure_server_tls_session_resumption(&mut cfg);
         Ok(Arc::new(cfg))
     }
 

@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -22,6 +22,9 @@ pub(super) static COPY_BUF_POOL: CopyBufPool = CopyBufPool::new();
 pub(super) struct CopyBufPool {
     pub(super) shards: [std::sync::Mutex<Vec<Vec<u8>>>; COPY_POOL_SHARDS],
     next_shard: AtomicUsize,
+    /// Tracks whether `get()` was invoked since the last `shrink_idle()` sweep.
+    /// Hot path performs a read-only `Relaxed` load when already true to avoid dirtying the cache line.
+    active: AtomicBool,
     #[cfg(test)]
     pub(super) live: AtomicUsize,
 }
@@ -31,12 +34,16 @@ impl CopyBufPool {
         Self {
             shards: [const { std::sync::Mutex::new(Vec::new()) }; COPY_POOL_SHARDS],
             next_shard: AtomicUsize::new(0),
+            active: AtomicBool::new(false),
             #[cfg(test)]
             live: AtomicUsize::new(0),
         }
     }
 
     pub(super) fn get(&self) -> PooledBuf<'_> {
+        if !self.active.load(Ordering::Relaxed) {
+            self.active.store(true, Ordering::Relaxed);
+        }
         let start = self.next_shard.fetch_add(1, Ordering::Relaxed) % COPY_POOL_SHARDS;
         // Bind before branching so Rust 2021 drops shards[start]'s MutexGuard immediately.
         let first = self.shards[start]
@@ -94,6 +101,32 @@ impl CopyBufPool {
             }
         }
     }
+
+    /// Reclaim all idle pooled 64 KiB buffers when no `get()` occurred since the previous sweep.
+    /// Buffers are dropped outside the shard mutexes to avoid stalling concurrent callers.
+    pub(super) fn shrink_idle(&self) -> usize {
+        if self.active.swap(false, Ordering::AcqRel) {
+            return 0;
+        }
+        let mut freed = 0usize;
+        for shard in &self.shards {
+            let drained = {
+                let mut guard = shard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                freed += guard.len();
+                std::mem::take(&mut *guard)
+            };
+            drop(drained);
+        }
+        freed
+    }
+}
+
+/// Periodically reclaim idle buffers from the global relay copy buffer pool (up to 8 MiB)
+/// when no relay userspace copy activity occurred since the previous sweep.
+pub fn shrink_idle_copy_pool() -> usize {
+    COPY_BUF_POOL.shrink_idle()
 }
 
 pub(super) struct PooledBuf<'a> {

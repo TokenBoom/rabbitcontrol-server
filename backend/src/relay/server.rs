@@ -456,35 +456,94 @@ impl RelayServer {
                 }
             };
 
-            let server = Arc::clone(&self);
-            let task_guard = TaskGuard::enter(Arc::clone(&self));
-            let tls_ctx = tls_ctx.clone();
-            tokio::spawn(async move {
-                let _task_guard = task_guard;
-                if let Some((acceptor, auth_store)) = tls_ctx {
-                    server
-                        .handle_tls_connection_inner(
-                            stream,
-                            peer_addr,
-                            acceptor,
-                            auth_store,
-                            Some(permit),
-                        )
-                        .await;
-                } else {
-                    tune_socket(&stream, peer_addr);
-                    let connect_kick_seq = server.kick_seq.load(Ordering::Acquire);
-                    server
-                        .handle_relay_stream_inner(
-                            RelayStream::Plain(stream),
-                            peer_addr,
-                            Some(permit),
-                            None,
-                            connect_kick_seq,
-                        )
-                        .await;
+            let spawn_conn =
+                |stream: TcpStream, peer_addr: SocketAddr, permit: OwnedSemaphorePermit| {
+                    let server = Arc::clone(&self);
+                    let task_guard = TaskGuard::enter(Arc::clone(&self));
+                    let tls_ctx = tls_ctx.clone();
+                    tokio::spawn(async move {
+                        let _task_guard = task_guard;
+                        if let Some((acceptor, auth_store)) = tls_ctx {
+                            server
+                                .handle_tls_connection_inner(
+                                    stream,
+                                    peer_addr,
+                                    acceptor,
+                                    auth_store,
+                                    Some(permit),
+                                )
+                                .await;
+                        } else {
+                            tune_socket(&stream, peer_addr);
+                            let connect_kick_seq = server.kick_seq.load(Ordering::Acquire);
+                            server
+                                .handle_relay_stream_inner(
+                                    RelayStream::Plain(stream),
+                                    peer_addr,
+                                    Some(permit),
+                                    None,
+                                    connect_kick_seq,
+                                )
+                                .await;
+                        }
+                    });
+                };
+
+            spawn_conn(stream, peer_addr, permit);
+
+            // Drain up to ACCEPT_BURST_CAP - 1 additional already-queued connections without
+            // blocking, acquiring a semaphore permit before each non-blocking poll_accept so
+            // max_connections is strictly respected.
+            for _ in 1..crate::net::ACCEPT_BURST_CAP {
+                if self.shutdown.is_cancelled() {
+                    return Ok(());
                 }
-            });
+                let ext_done = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(external_shutdown.as_mut(), cx).is_ready(),
+                    )
+                })
+                .await;
+                if ext_done {
+                    return Ok(());
+                }
+                let Ok(burst_permit) = self.conn_semaphore.clone().try_acquire_owned() else {
+                    break;
+                };
+                let next = std::future::poll_fn(|cx| match listener.poll_accept(cx) {
+                    std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                    std::task::Poll::Pending => std::task::Poll::Ready(None),
+                })
+                .await;
+                match next {
+                    Some(Ok((s2, p2))) => spawn_conn(s2, p2, burst_permit),
+                    Some(Err(err))
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        drop(burst_permit);
+                    }
+                    Some(Err(err)) => {
+                        drop(burst_permit);
+                        warn!(error = %err, "TCP relay accept error; backing off 50ms");
+                        tokio::select! {
+                            biased;
+                            _ = &mut server_shutdown => return Ok(()),
+                            _ = &mut external_shutdown => return Ok(()),
+                            _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                        }
+                        break;
+                    }
+                    None => {
+                        drop(burst_permit);
+                        break;
+                    }
+                }
+            }
         }
     }
 
