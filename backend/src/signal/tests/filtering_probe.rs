@@ -46,6 +46,7 @@ async fn register_peer_with_nat_and_token(
             nat_filtering: nat_filtering.map(str::to_string),
             rcp2_v2: true,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -762,6 +763,7 @@ fn nat_filtering_whitelist_and_serde_backward_compatibility() {
         nat_filtering: None,
         rcp2_v2: false,
         tcp_punch: false,
+        power_control_capable: None,
     };
     let reg_json = serde_json::to_string(&reg).unwrap();
     assert!(!reg_json.contains("nat_filtering"));

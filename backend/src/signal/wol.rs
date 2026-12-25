@@ -7,15 +7,16 @@ use tracing::{debug, info, warn};
 
 use crate::generated::error_codes::wire as err_code;
 use crate::store::{
-    is_valid_device_id, normalize_device_id, normalize_mac_addr, parse_mac_addr_bytes,
+    is_valid_device_id, normalize_device_id, normalize_mac_addr, parse_mac_addr_bytes, DeviceRecord,
 };
+use uuid::Uuid;
 
 use super::codec_udp::canonical_ip;
 use super::hub::SignalHub;
 use super::state::PeerCancel;
 use super::types::{
     SignalMsg, MAX_SESSION_ID_LEN, WOL_MAGIC_PACKET_LEN, WOL_METHOD_ALREADY_ONLINE,
-    WOL_METHOD_LAN_PEER, WOL_METHOD_NONE, WOL_METHOD_SERVER, WOL_UDP_PORT,
+    WOL_METHOD_LAN_PEER, WOL_METHOD_NONE, WOL_METHOD_SELF_LAN, WOL_METHOD_SERVER, WOL_UDP_PORT,
 };
 use super::validation::{check_sliding_window_rate_limit, random_hex, validate_ascii_token};
 
@@ -229,6 +230,29 @@ pub(super) fn score_wol_relay_candidate(
     }
 }
 
+/// Authoritative Wake-on-LAN reachability evaluation for a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WolReachability {
+    pub reachable: bool,
+    pub reason: &'static str,
+}
+
+/// Sanitize a device's historical LAN addresses to a deduplicated list of private RFC 1918 IPv4
+/// strings without ports (for owner-scoped REST visibility and `self_lan` WoL responses).
+pub fn sanitize_private_lan_ips(raw_addrs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in raw_addrs {
+        let Some(v4) = extract_private_ipv4(raw) else {
+            continue;
+        };
+        let ip_str = v4.to_string();
+        if !out.contains(&ip_str) {
+            out.push(ip_str);
+        }
+    }
+    out
+}
+
 /// Compute directed `/24` subnet broadcast destinations (port 9) for all private IPv4 LAN
 /// addresses, followed by the limited broadcast address `255.255.255.255:9`.
 pub fn wol_broadcast_targets(target_lan_addrs: &[String]) -> Vec<SocketAddr> {
@@ -278,6 +302,88 @@ async fn send_server_wol_magic_packet(
 }
 
 impl SignalHub {
+    /// Evaluate authoritative Wake-on-LAN reachability for `target_rec` under `owner_user_id`,
+    /// reusing the exact same `score_wol_relay_candidate` logic as `handle_wol_request`.
+    ///
+    /// `verified_caller_device_id` MUST already be validated to belong to `owner_user_id`.
+    pub fn evaluate_device_wol_reachability(
+        &self,
+        target_rec: &DeviceRecord,
+        target_online: bool,
+        owner_user_id: Uuid,
+        verified_caller_device_id: Option<&str>,
+    ) -> WolReachability {
+        if target_online {
+            return WolReachability {
+                reachable: false,
+                reason: "online",
+            };
+        }
+        if target_rec.disabled {
+            return WolReachability {
+                reachable: false,
+                reason: "device_disabled",
+            };
+        }
+        if !target_rec.wol_capable() {
+            return WolReachability {
+                reachable: false,
+                reason: "wol_disabled",
+            };
+        }
+
+        let mut has_other_lan_peer = false;
+        let mut has_self_lan = false;
+        for entry in &self.peers {
+            let peer_id = entry.key().as_str();
+            if peer_id == target_rec.device_id {
+                continue;
+            }
+            let peer = entry.value();
+            if peer.owner_user_id != Some(owner_user_id) {
+                continue;
+            }
+            let score = score_wol_relay_candidate(
+                &target_rec.last_public_ip,
+                &target_rec.last_lan_addrs,
+                peer.remote_addr.ip(),
+                &peer.lan_addrs,
+            );
+            if score == 0 {
+                continue;
+            }
+            if verified_caller_device_id == Some(peer_id) {
+                has_self_lan = true;
+            } else {
+                has_other_lan_peer = true;
+                break;
+            }
+        }
+
+        if has_other_lan_peer {
+            WolReachability {
+                reachable: true,
+                reason: WOL_METHOD_LAN_PEER,
+            }
+        } else if has_self_lan {
+            WolReachability {
+                reachable: true,
+                reason: WOL_METHOD_SELF_LAN,
+            }
+        } else if self.config.allow_server_wol {
+            WolReachability {
+                reachable: true,
+                reason: WOL_METHOD_SERVER,
+            }
+        } else {
+            WolReachability {
+                reachable: false,
+                reason: "no_relay_peer",
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_wol_request(
         &self,
         device_id: &str,
@@ -286,6 +392,7 @@ impl SignalHub {
         self_tx: &mpsc::Sender<SignalMsg>,
         request_id: Option<String>,
         target_device_id: String,
+        supports_self_lan: bool,
     ) {
         let target_norm = normalize_device_id(&target_device_id);
         let caller_request_id = match request_id {
@@ -301,6 +408,8 @@ impl SignalHub {
                             method: WOL_METHOD_NONE.into(),
                             code: Some(err_code::INVALID_INPUT.into()),
                             message: reason,
+                            mac_addr: None,
+                            target_lan_addrs: Vec::new(),
                         },
                     );
                     return;
@@ -321,6 +430,8 @@ impl SignalHub {
                     method: WOL_METHOD_NONE.into(),
                     code: Some(code.into()),
                     message,
+                    mac_addr: None,
+                    target_lan_addrs: Vec::new(),
                 },
             );
         };
@@ -480,6 +591,8 @@ impl SignalHub {
                     method: WOL_METHOD_ALREADY_ONLINE.into(),
                     code: None,
                     message: "target device is already online".into(),
+                    mac_addr: None,
+                    target_lan_addrs: Vec::new(),
                 },
             );
             return;
@@ -539,13 +652,57 @@ impl SignalHub {
                         method: WOL_METHOD_LAN_PEER.into(),
                         code: None,
                         message: "wake-on-lan magic packet relayed via same-LAN peer".into(),
+                        mac_addr: None,
+                        target_lan_addrs: Vec::new(),
                     },
                 );
                 return;
             }
         }
 
-        // Route 3: Direct UDP broadcast from server when explicitly enabled via ALLOW_SERVER_WOL=true.
+        // Route 3: Caller-self local broadcast when caller explicitly declares `supports_self_lan`
+        // and passes the exact same cross-site / same-LAN scoring check.
+        if supports_self_lan {
+            let caller_eligible = self
+                .peers
+                .get(device_id)
+                .filter(|p| p.conn_id == conn_id && p.owner_user_id == Some(caller_uid))
+                .is_some_and(|caller_peer| {
+                    score_wol_relay_candidate(
+                        &target_rec.last_public_ip,
+                        &target_rec.last_lan_addrs,
+                        caller_peer.remote_addr.ip(),
+                        &caller_peer.lan_addrs,
+                    ) > 0
+                });
+            if caller_eligible {
+                let sanitized_lan_ips = sanitize_private_lan_ips(&target_rec.last_lan_addrs);
+                info!(
+                    caller = %device_id,
+                    target = %target_norm,
+                    "authorizing caller self_lan Wake-on-LAN broadcast"
+                );
+                Self::send_nonblocking(
+                    self_tx,
+                    device_id,
+                    SignalMsg::WolAck {
+                        request_id: caller_request_id,
+                        target_device_id: target_norm,
+                        ok: true,
+                        method: WOL_METHOD_SELF_LAN.into(),
+                        code: None,
+                        message:
+                            "wake-on-lan magic packet authorized for caller local LAN broadcast"
+                                .into(),
+                        mac_addr: Some(mac_addr),
+                        target_lan_addrs: sanitized_lan_ips,
+                    },
+                );
+                return;
+            }
+        }
+
+        // Route 4: Direct UDP broadcast from server when explicitly enabled via ALLOW_SERVER_WOL=true.
         if self.config.allow_server_wol {
             match send_server_wol_magic_packet(&mac_addr, &target_rec.last_lan_addrs).await {
                 Ok(()) => {
@@ -564,6 +721,8 @@ impl SignalHub {
                             method: WOL_METHOD_SERVER.into(),
                             code: None,
                             message: "wake-on-lan magic packet broadcast by server".into(),
+                            mac_addr: None,
+                            target_lan_addrs: Vec::new(),
                         },
                     );
                 }
@@ -583,7 +742,7 @@ impl SignalHub {
             return;
         }
 
-        // Route 4: No relay peer available and server-side WoL disabled.
+        // Route 5: No relay peer available and server-side WoL disabled.
         send_err(
             err_code::WOL_NO_RELAY_PEER,
             "no online same-LAN peer available to relay wake-on-lan packet".into(),

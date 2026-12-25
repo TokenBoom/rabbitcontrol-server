@@ -72,6 +72,7 @@ async fn kick_during_inflight_register_and_heartbeat_clears_ephemeral_online() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -137,6 +138,7 @@ async fn kick_during_inflight_register_and_heartbeat_clears_ephemeral_online() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -233,6 +235,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
         SignalMsg::Register {
             device_id: None,
@@ -260,6 +263,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
         SignalMsg::Register {
             device_id: None,
@@ -287,6 +291,7 @@ async fn h5_oversized_fields_rejected_without_kicking_victim_and_writer_skips_ba
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     ] {
         let mut s = TcpStream::connect(tcp_addr).await.unwrap();
@@ -629,6 +634,7 @@ async fn h6_rate_limit_token_cap_and_failed_delivery_token_cleanup() {
                 allow_remote_assist: false,
                 allow_remote_control: true,
                 wol_capable: false,
+                power_control_capable: false,
                 hostname: String::new(),
                 alias: String::new(),
                 os: String::new(),
@@ -788,6 +794,7 @@ async fn h7_max_connections_and_incremental_truncated_frame_read() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -877,6 +884,7 @@ async fn m4_concurrent_register_disable_and_kick_maintains_consistency() {
                     nat_filtering: None,
                     rcp2_v2: false,
                     tcp_punch: false,
+                    power_control_capable: None,
                 },
             )
             .await;
@@ -953,6 +961,7 @@ async fn m4_concurrent_register_disable_and_kick_maintains_consistency() {
                     nat_filtering: None,
                     rcp2_v2: false,
                     tcp_punch: false,
+                    power_control_capable: None,
                 },
             )
             .await;

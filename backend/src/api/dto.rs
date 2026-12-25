@@ -244,6 +244,12 @@ pub struct MyDeviceView {
     pub allow_remote_control: bool,
     #[serde(default)]
     pub wol_capable: bool,
+    #[serde(default)]
+    pub wol_reachable: bool,
+    #[serde(default)]
+    pub wol_reachability_reason: String,
+    #[serde(default)]
+    pub power_control_capable: bool,
     pub disabled: bool,
     pub online: bool,
     pub in_session: bool,
@@ -253,6 +259,8 @@ pub struct MyDeviceView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_udp_addr: Option<String>,
     pub lan_addrs: Vec<String>,
+    #[serde(default)]
+    pub last_lan_addrs: Vec<String>,
     pub bound_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,

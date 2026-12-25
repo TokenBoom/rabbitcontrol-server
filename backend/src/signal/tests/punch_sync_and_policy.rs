@@ -62,6 +62,7 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -131,6 +132,7 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
             allow_remote_assist: true,
             allow_remote_control: false,
             wol_capable: false,
+            power_control_capable: false,
             hostname: "synth".into(),
             alias: String::new(),
             os: "android".into(),
@@ -190,6 +192,7 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
             total_memory_mb: None,
             os_version: None,
             gpu_model: None,
+            power_control_capable: None,
         },
     )
     .await
@@ -239,6 +242,7 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
             total_memory_mb: None,
             os_version: None,
             gpu_model: None,
+            power_control_capable: None,
         },
     )
     .await
@@ -286,6 +290,7 @@ async fn anonymous_no_auth_mode_still_blocks_remote_control_disabled_and_partial
             total_memory_mb: None,
             os_version: None,
             gpu_model: None,
+            power_control_capable: None,
         },
     )
     .await
@@ -350,6 +355,7 @@ async fn punch_coord_delivers_alt_ip_secret_rtt_sync_and_nat_port_ranges() {
             nat_filtering: None,
             rcp2_v2: true,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -396,6 +402,7 @@ async fn punch_coord_delivers_alt_ip_secret_rtt_sync_and_nat_port_ranges() {
             nat_filtering: None,
             rcp2_v2: true,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -675,6 +682,7 @@ async fn punch_secret_requires_both_peers_rcp2_v2() {
                 nat_filtering: None,
                 rcp2_v2: host_v2,
                 tcp_punch: false,
+                power_control_capable: None,
             },
         )
         .await
@@ -713,6 +721,7 @@ async fn punch_secret_requires_both_peers_rcp2_v2() {
                 nat_filtering: None,
                 rcp2_v2: client_v2,
                 tcp_punch: false,
+                power_control_capable: None,
             },
         )
         .await
@@ -829,6 +838,7 @@ async fn hardware_metadata_register_update_assist_and_status_broadcast() {
         allow_remote_assist: false,
         allow_remote_control: true,
         wol_capable: false,
+        power_control_capable: false,
     })
     .unwrap();
     assert!(!empty_status_json.contains("cpu_model"));
@@ -884,6 +894,7 @@ async fn hardware_metadata_register_update_assist_and_status_broadcast() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -923,6 +934,7 @@ async fn hardware_metadata_register_update_assist_and_status_broadcast() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -968,6 +980,7 @@ async fn hardware_metadata_register_update_assist_and_status_broadcast() {
             total_memory_mb: Some(131072),
             os_version: Some("macOS 15.2".into()),
             gpu_model: None,
+            power_control_capable: None,
         },
     )
     .await
@@ -1006,6 +1019,7 @@ async fn hardware_metadata_register_update_assist_and_status_broadcast() {
             total_memory_mb: None,
             os_version: None,
             gpu_model: None,
+            power_control_capable: None,
         },
     )
     .await

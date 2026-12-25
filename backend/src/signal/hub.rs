@@ -19,7 +19,8 @@ use crate::store::{normalize_device_id, AuthStore, DeviceStore};
 use super::codec_udp::update_smoothed_rtt_ms;
 use super::state::{
     apply_peer_nat_update, device_lock_index, ActivePeer, DeviceStatusBroadcast, PeerCancel,
-    PeerNatUpdate, PendingTcpPunchStore, RecentConnectSession, SignalShutdown, DEVICE_LOCK_STRIPES,
+    PeerNatUpdate, PendingPowerAction, PendingTcpPunchStore, RecentConnectSession, SignalShutdown,
+    DEVICE_LOCK_STRIPES,
 };
 use super::types::{
     ActiveControllerSummary, SignalConfig, SignalMsg, DEFAULT_RECENT_CONNECT_SESSION_TTL,
@@ -39,6 +40,9 @@ pub struct SignalHub {
     pub(super) tcp_probe_rate_limits: DashMap<IpAddr, VecDeque<Instant>>,
     pub(super) wol_rate_limits: DashMap<String, VecDeque<Instant>>,
     pub(super) wol_caller_rate_limits: DashMap<String, VecDeque<Instant>>,
+    pub(super) power_caller_rate_limits: DashMap<String, VecDeque<Instant>>,
+    pub(super) power_target_rate_limits: DashMap<String, VecDeque<Instant>>,
+    pub(super) pending_power_actions: DashMap<(String, String), PendingPowerAction>,
     pub(super) issued_relay_tokens: DashMap<String, Instant>,
     pub(super) recent_connect_sessions: DashMap<String, RecentConnectSession>,
     pub(super) recent_peer_disconnects: DashMap<String, Instant>,
@@ -75,6 +79,9 @@ impl SignalHub {
             tcp_probe_rate_limits: DashMap::new(),
             wol_rate_limits: DashMap::new(),
             wol_caller_rate_limits: DashMap::new(),
+            power_caller_rate_limits: DashMap::new(),
+            power_target_rate_limits: DashMap::new(),
+            pending_power_actions: DashMap::new(),
             issued_relay_tokens: DashMap::new(),
             recent_connect_sessions: DashMap::new(),
             recent_peer_disconnects: DashMap::new(),
@@ -112,6 +119,9 @@ impl SignalHub {
             tcp_probe_rate_limits: DashMap::new(),
             wol_rate_limits: DashMap::new(),
             wol_caller_rate_limits: DashMap::new(),
+            power_caller_rate_limits: DashMap::new(),
+            power_target_rate_limits: DashMap::new(),
+            pending_power_actions: DashMap::new(),
             issued_relay_tokens: DashMap::new(),
             recent_connect_sessions: DashMap::new(),
             recent_peer_disconnects: DashMap::new(),
@@ -249,6 +259,25 @@ impl SignalHub {
             self.config.wol_caller_rate_limit_window,
             now,
         );
+        removed += Self::prune_rate_limit_table(
+            &self.power_caller_rate_limits,
+            self.config.power_caller_rate_limit_window,
+            now,
+        );
+        removed += Self::prune_rate_limit_table(
+            &self.power_target_rate_limits,
+            self.config.power_target_rate_limit_window,
+            now,
+        );
+
+        self.pending_power_actions.retain(|_, entry| {
+            let keep = entry.expires_at > now;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        crate::mem::shrink_dashmap_if_sparse(&self.pending_power_actions);
 
         self.issued_relay_tokens.retain(|_, exp| {
             let keep = *exp > now;
@@ -309,6 +338,30 @@ impl SignalHub {
     pub fn is_peer_connected(&self, device_id: &str) -> bool {
         let norm = normalize_device_id(device_id);
         self.peers.contains_key(&norm)
+    }
+
+    pub fn peer_power_control_capable(&self, device_id: &str) -> bool {
+        let norm = normalize_device_id(device_id);
+        self.peers
+            .get(&norm)
+            .is_some_and(|p| p.power_control_capable)
+    }
+
+    /// Return `Some(norm_device_id)` if `raw_device_id` is a valid online peer strictly owned by
+    /// `owner_user_id`; otherwise `None` (fail-closed against cross-account probing).
+    pub fn verified_online_owner_device_id(
+        &self,
+        raw_device_id: &str,
+        owner_user_id: Uuid,
+    ) -> Option<String> {
+        let norm = normalize_device_id(raw_device_id);
+        if !crate::store::is_valid_device_id(&norm) {
+            return None;
+        }
+        self.peers
+            .get(&norm)
+            .filter(|p| p.owner_user_id == Some(owner_user_id))
+            .map(|_| norm)
     }
 
     pub fn peer_lan_addrs(&self, device_id: &str) -> Option<Vec<String>> {
@@ -565,6 +618,7 @@ impl SignalHub {
             allow_remote_assist: status.allow_remote_assist,
             allow_remote_control: status.allow_remote_control,
             wol_capable: status.wol_capable,
+            power_control_capable: status.online && status.power_control_capable,
         };
         for (peer_id, peer_tx) in targets {
             Self::send_nonblocking(&peer_tx, &peer_id, msg.clone());
@@ -606,7 +660,7 @@ impl SignalHub {
         let norm = normalize_device_id(&updated.device_id);
         let wol_capable = updated.wol_capable();
         let effective_mac = updated.effective_mac_address();
-        let self_tx = {
+        let self_peer = {
             let _guard = self.lock_device(&norm).await;
             if let Some(mut peer) = self.peers.get_mut(&norm) {
                 peer.alias = updated.alias.clone();
@@ -618,13 +672,14 @@ impl SignalHub {
                 peer.total_memory_mb = updated.total_memory_mb;
                 peer.os_version = updated.os_version.clone();
                 peer.gpu_model = updated.gpu_model.clone();
-                Some(peer.tx.clone())
+                Some((peer.tx.clone(), peer.power_control_capable))
             } else {
                 None
             }
         };
-        let online = self_tx.is_some();
-        if let Some(peer_tx) = self_tx {
+        let online = self_peer.is_some();
+        let power_control_capable = self_peer.as_ref().is_some_and(|(_, cap)| *cap);
+        if let Some((peer_tx, _)) = self_peer {
             let msg = SignalMsg::DeviceStatusChanged {
                 device_id: norm.clone(),
                 online: true,
@@ -641,6 +696,7 @@ impl SignalHub {
                 allow_remote_assist: updated.allow_remote_assist,
                 allow_remote_control: updated.allow_remote_control,
                 wol_capable,
+                power_control_capable,
             };
             Self::send_nonblocking(&peer_tx, &norm, msg);
         }
@@ -661,6 +717,7 @@ impl SignalHub {
             allow_remote_assist: updated.allow_remote_assist,
             allow_remote_control: updated.allow_remote_control,
             wol_capable,
+            power_control_capable,
         });
     }
 
@@ -681,6 +738,7 @@ impl SignalHub {
             removed
         };
         if let Some((_, peer)) = removed {
+            self.cleanup_pending_power_actions_for_peer(&norm, peer.conn_id);
             self.clear_recent_peer_disconnect(&norm);
             if !peer.active_controllers.is_empty() {
                 self.broadcast_device_control_state(peer.owner_user_id, &norm, Vec::new());

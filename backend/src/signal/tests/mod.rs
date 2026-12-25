@@ -18,6 +18,7 @@ mod control_state;
 mod filtering_probe;
 mod lifecycle;
 mod multi_egress;
+mod power;
 mod punch_sync_and_policy;
 mod server2_fixes;
 mod takeover;
@@ -225,6 +226,7 @@ async fn register_peer_helper(
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -378,6 +380,7 @@ async fn register_authed_peer_helper(
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await

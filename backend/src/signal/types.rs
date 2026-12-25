@@ -55,6 +55,15 @@ pub const DEFAULT_UDP_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 pub const DEFAULT_WOL_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(5);
 pub const DEFAULT_WOL_CALLER_RATE_LIMIT_MAX: usize = 10;
 pub const DEFAULT_WOL_CALLER_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
+pub const DEFAULT_POWER_CALLER_RATE_LIMIT_MAX: usize = 5;
+pub const DEFAULT_POWER_CALLER_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(30);
+pub const DEFAULT_POWER_TARGET_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(15);
+pub const DEFAULT_POWER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MAX_PENDING_POWER_ACTIONS: usize = 2_048;
+pub const MAX_POWER_ACTION_DELAY_SECS: u16 = 300;
+pub const POWER_COUNTDOWN_TTL_GRACE: Duration = Duration::from_secs(30);
+pub const MAX_POWER_PENDING_TTL: Duration = Duration::from_secs(360);
+pub const MAX_POWER_MESSAGE_LEN: usize = 256;
 pub const DEFAULT_TCP_PUNCH_PENDING_TTL: Duration = Duration::from_secs(15);
 pub const DEFAULT_MAX_PENDING_TCP_PUNCHES: usize = 4_096;
 pub const DEFAULT_OFFLINE_CONTROLLER_GRACE_TTL: Duration = Duration::from_secs(15);
@@ -64,6 +73,7 @@ pub const WOL_MAGIC_PACKET_LEN: usize = 102;
 pub const WOL_UDP_PORT: u16 = 9;
 pub const WOL_METHOD_ALREADY_ONLINE: &str = "already_online";
 pub const WOL_METHOD_LAN_PEER: &str = "lan_peer";
+pub const WOL_METHOD_SELF_LAN: &str = "self_lan";
 pub const WOL_METHOD_SERVER: &str = "server";
 pub const WOL_METHOD_NONE: &str = "none";
 
@@ -161,6 +171,8 @@ pub enum SignalMsg {
         rcp2_v2: bool,
         #[serde(default)]
         tcp_punch: bool,
+        #[serde(default)]
+        power_control_capable: Option<bool>,
     },
     TcpProbe {
         device_id: String,
@@ -227,6 +239,8 @@ pub enum SignalMsg {
         os_version: Option<String>,
         #[serde(default)]
         gpu_model: Option<String>,
+        #[serde(default)]
+        power_control_capable: Option<bool>,
     },
     DeviceStatusChanged {
         device_id: String,
@@ -273,6 +287,8 @@ pub enum SignalMsg {
         allow_remote_control: bool,
         #[serde(default)]
         wol_capable: bool,
+        #[serde(default)]
+        power_control_capable: bool,
     },
     ControlStateReport {
         #[serde(default)]
@@ -433,6 +449,8 @@ pub enum SignalMsg {
         #[serde(default)]
         request_id: Option<String>,
         target_device_id: String,
+        #[serde(default)]
+        supports_self_lan: bool,
     },
     WolRelay {
         request_id: String,
@@ -449,6 +467,57 @@ pub enum SignalMsg {
         method: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mac_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_lan_addrs: Vec<String>,
+    },
+    PowerActionRequest {
+        request_id: String,
+        target_device_id: String,
+        action: String,
+        #[serde(default)]
+        delay_secs: u16,
+        #[serde(default)]
+        force: bool,
+    },
+    PowerAction {
+        request_id: String,
+        requester_device_id: String,
+        #[serde(default)]
+        requester_hostname: String,
+        action: String,
+        #[serde(default)]
+        delay_secs: u16,
+        #[serde(default)]
+        force: bool,
+    },
+    PowerActionAck {
+        request_id: String,
+        target_device_id: String,
+        ok: bool,
+        status: String,
+        #[serde(default)]
+        effective_delay_secs: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default)]
+        message: String,
+    },
+    PowerActionCancel {
+        request_id: String,
+        target_device_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requester_device_id: Option<String>,
+    },
+    PowerActionStatus {
+        request_id: String,
+        target_device_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default)]
         message: String,
     },
     Kicked {
@@ -480,6 +549,11 @@ pub struct SignalConfig {
     pub wol_rate_limit_window: Duration,
     pub wol_caller_rate_limit_max: usize,
     pub wol_caller_rate_limit_window: Duration,
+    pub power_caller_rate_limit_max: usize,
+    pub power_caller_rate_limit_window: Duration,
+    pub power_target_rate_limit_window: Duration,
+    pub power_ack_timeout: Duration,
+    pub max_pending_power_actions: usize,
     pub allow_server_wol: bool,
     pub public_udp_probe_addr: String,
     pub public_udp_probe_alt_addr: Option<String>,
@@ -511,6 +585,11 @@ impl Default for SignalConfig {
             wol_rate_limit_window: DEFAULT_WOL_RATE_LIMIT_WINDOW,
             wol_caller_rate_limit_max: DEFAULT_WOL_CALLER_RATE_LIMIT_MAX,
             wol_caller_rate_limit_window: DEFAULT_WOL_CALLER_RATE_LIMIT_WINDOW,
+            power_caller_rate_limit_max: DEFAULT_POWER_CALLER_RATE_LIMIT_MAX,
+            power_caller_rate_limit_window: DEFAULT_POWER_CALLER_RATE_LIMIT_WINDOW,
+            power_target_rate_limit_window: DEFAULT_POWER_TARGET_RATE_LIMIT_WINDOW,
+            power_ack_timeout: DEFAULT_POWER_ACK_TIMEOUT,
+            max_pending_power_actions: MAX_PENDING_POWER_ACTIONS,
             allow_server_wol: false,
             public_udp_probe_addr: "127.0.0.1:21116".to_string(),
             public_udp_probe_alt_addr: None,

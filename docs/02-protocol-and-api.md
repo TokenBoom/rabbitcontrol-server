@@ -108,7 +108,8 @@ Every message in both directions is length-prefixed:
 - `nat_filtering` (optional string, omitted when `None`): client-classified NAT filtering behavior normalized case-insensitively against the strict whitelist (`"unknown"`, `"endpoint_independent"`, `"port_independent"`, `"address_port_dependent"`; unrecognized values are safely ignored as `None` for backward compatibility).
 - `rcp2_v2` (optional bool, default `false`): declares support for `RCP2 v2` 48-byte HMAC-SHA256 authenticated punch packets; omitted by legacy (`< v0.2.5`) clients and treated as `false`.
 - `tcp_punch` (optional bool, default `false`): declares support for bilateral TCP simultaneous-open hole punching (`tcp_punch_offer` / `tcp_punch_request` / `tcp_punch_coord`). Omitted by legacy clients and treated as `false`.
-- `device_status_changed` broadcasts and `/api/v1/me/devices`, `/api/v1/devices` views also expose `app_version`, `arch`, `cpu_model`, `mac_address` (falling back to normalized `mac_addr` when `mac_address` is empty), `total_memory_mb`, `os_version`, `gpu_model`, `allow_remote_assist`, `allow_remote_control`, and `wol_capable` (`wol_enabled && valid(mac_addr)`). The internal WoL key `mac_addr` itself is **never** serialized in device list or status broadcasts.
+- `power_control_capable` (optional bool, default `false`): runtime capability indicating whether this online device supports and currently allows remote reboot/shutdown instructions (stored strictly in in-memory `ActivePeer` state; no DB schema migration required). Also supported as a standalone field in `update_assist_state`.
+- `device_status_changed` broadcasts and `/api/v1/me/devices`, `/api/v1/devices` views also expose `app_version`, `arch`, `cpu_model`, `mac_address` (falling back to normalized `mac_addr` when `mac_address` is empty), `total_memory_mb`, `os_version`, `gpu_model`, `allow_remote_assist`, `allow_remote_control`, and `wol_capable` (`wol_enabled && valid(mac_addr)`). Runtime `power_control_capable` (`online && peer.power_control_capable`) is exposed on `device_status_changed` broadcasts and owner-scoped `GET /api/v1/me/devices` (not `/api/v1/devices`). Additionally, `GET /api/v1/me/devices` accepts an optional `X-RC-Device-Id` header (validated to be an online peer owned by the authenticated user; fail-closed otherwise) and returns authoritative `wol_reachable`, `wol_reachability_reason` (`"online"` / `"device_disabled"` / `"lan_peer"` / `"self_lan"` / `"server"` / `"wol_disabled"` / `"no_relay_peer"`), and port-stripped private IPv4 `last_lan_addrs`. The internal WoL key `mac_addr` itself is **never** serialized in device list or status broadcasts.
 
 #### `tcp_probe` (Client -> Server, short-lived `:21116/tcp` Scheme A probe)
 
@@ -166,7 +167,8 @@ Updates the device's remote-assist, remote-control, Wake-on-LAN, and/or incremen
 - `mac_addr` (optional string): optional unicast MAC address (`aa:bb:cc:dd:ee:ff`); validated with the same strict rules as `register`.
 - `wol_enabled` (optional bool): optional Wake-on-LAN opt-in flag; omitted preserves the existing stored value.
 - `cpu_model`, `mac_address`, `total_memory_mb`, `os_version`, `gpu_model` (optional): incremental hardware metadata updates using the same validation/normalization rules as `register`; omitted, empty, or `0` values preserve previously stored DB values.
-- At least one effective field among `allow_remote_assist`, `allow_remote_control`, `mac_addr`, `wol_enabled`, or non-empty/`>0` hardware metadata fields must be present (otherwise the server responds with `error` `code = "invalid_payload"`). If persistence fails or affects 0 rows, the server returns an `error` frame without mutating in-memory peer state or broadcasting `device_status_changed`.
+- `power_control_capable` (optional bool): updates the in-memory runtime remote power control capability of the active peer without touching the database.
+- At least one effective field among `allow_remote_assist`, `allow_remote_control`, `mac_addr`, `wol_enabled`, `power_control_capable`, or non-empty/`>0` hardware metadata fields must be present (otherwise the server responds with `error` `code = "invalid_payload"`). If persistence fails or affects 0 rows, the server returns an `error` frame without mutating in-memory peer state or broadcasting `device_status_changed`.
 
 #### `device_status_changed` (Server -> Same-Account Online Peers)
 
@@ -187,11 +189,12 @@ Updates the device's remote-assist, remote-control, Wake-on-LAN, and/or incremen
   "gpu_model": "Apple M3 Max",
   "allow_remote_assist": false,
   "allow_remote_control": true,
-  "wol_capable": true
+  "wol_capable": true,
+  "power_control_capable": true
 }
 ```
 
-Pushed to other online peers belonging to the same `owner_user_id` on register (online), disconnect/kick (offline), `update_assist_state`, and `heartbeat` (when `wol_capable` changes). `cpu_model`, `mac_address`, `os_version`, `gpu_model` are omitted when empty and `total_memory_mb` is omitted when `0` (`skip_serializing_if`), preserving wire compatibility with legacy clients. `wol_capable` is `true` iff `wol_enabled == true` and a valid unicast `mac_addr` is stored; the internal `mac_addr` field is never serialized (`mac_address` falls back to normalized `mac_addr` when empty). On REST `PATCH /api/v1/me/devices/{id}`, `device_status_changed` is pushed both to other same-account online peers **and** to the target device itself (if online) so the device can synchronize its local policy cache without stale overwrite on reconnect.
+Pushed to other online peers belonging to the same `owner_user_id` on register (online), disconnect/kick (offline), `update_assist_state`, and `heartbeat` (when `wol_capable` changes). `cpu_model`, `mac_address`, `os_version`, `gpu_model` are omitted when empty and `total_memory_mb` is omitted when `0` (`skip_serializing_if`), preserving wire compatibility with legacy clients. `wol_capable` is `true` iff `wol_enabled == true` and a valid unicast `mac_addr` is stored; `power_control_capable` reflects `online && peer.power_control_capable`; the internal `mac_addr` field is never serialized (`mac_address` falls back to normalized `mac_addr` when empty). On REST `PATCH /api/v1/me/devices/{id}`, `device_status_changed` is pushed both to other same-account online peers **and** to the target device itself (if online) so the device can synchronize its local policy cache without stale overwrite on reconnect (preserving the peer's live `power_control_capable`).
 
 #### `ActiveControllerSummary` (Shared Signaling & REST Sub-object)
 
@@ -579,7 +582,8 @@ Requests the server to wake an offline device owned by the **same authenticated 
 {
   "type": "wol_request",
   "request_id": "optional-req-id",
-  "target_device_id": "987654321"
+  "target_device_id": "987654321",
+  "supports_self_lan": true
 }
 ```
 
@@ -589,11 +593,12 @@ Requests the server to wake an offline device owned by the **same authenticated 
     1. Per-caller bounded sliding window (evaluated immediately after authenticating caller and **before** target DB lookups, mitigating device ID enumeration and DB read amplification; default 10 requests / 10 seconds);
     2. Per-`target_device_id` bounded sliding window (at most 1 request per `target_device_id` every **5 seconds**). Excess requests receive `wol_ack` (`ok = false, method = "none", code = "rate_limited"`).
   - Target device MUST have `wol_enabled == true` and a valid stored unicast `mac_addr`, otherwise the server replies `wol_ack` (`ok = false, method = "none", code = "wol_disabled"`).
-- **3-way wake routing priority**:
+- **Wake routing priority (4 active routes + fallback)**:
   1. **Target already online**: replies immediately with `wol_ack` (`ok = true, method = "already_online"`).
   2. **Same-account LAN peer relay (`lan_peer`)**: searches other currently online peers belonging to the same `owner_user_id` (`peer_id != target_device_id && peer_id != caller_device_id`). When both `target.last_public_ip` and `peer.remote_addr.ip()` are distinct routable public IPs, RFC 1918 `/24` overlap is **strictly rejected** to prevent cross-site misrouting across common `192.168.1.0/24` networks. Eligible peers are prioritized as `(same_public_ip && same_private_slash24)` > `(same_public_ip)` > `(same_private_slash24 fallback when last_public_ip is empty or either side uses private/loopback addressing)`. Pushes `wol_relay` to the highest-priority deliverable peer and returns `wol_ack` (`ok = true, method = "lan_peer"`).
-  3. **Server direct broadcast (`server`)**: if no eligible same-LAN peer is online and `ALLOW_SERVER_WOL=true` (default `false`), the server constructs a standard 102-byte magic packet (`6×0xFF + 16×MAC`) and broadcasts it over UDP (`SO_BROADCAST`) to each target private IPv4 `/24` directed broadcast `:9` plus `255.255.255.255:9`. Replies `wol_ack` (`ok = true, method = "server"`) on success or `wol_ack` (`ok = false, method = "none", code = "wol_send_failed"`) on failure.
-  4. **No relay peer available**: replies `wol_ack` (`ok = false, method = "none", code = "wol_no_relay_peer"`).
+  3. **Caller-self local LAN broadcast (`self_lan`)**: if no other online relay peer matched and the caller explicitly declared `supports_self_lan: true` (preserving backward compatibility with legacy clients), evaluates the caller's own active peer using the exact same `score_wol_relay_candidate` check. When eligible (`score > 0`), replies `wol_ack` (`ok = true, method = "self_lan", mac_addr, target_lan_addrs` where `target_lan_addrs` is sanitized to port-stripped RFC 1918 IPv4s) so the caller sends the 102-byte UDP magic packet locally and reports real send failures (`wol_send_failed`) to its UI.
+  4. **Server direct broadcast (`server`)**: if no eligible same-LAN peer (nor `self_lan` caller) matched and `ALLOW_SERVER_WOL=true` (default `false`), the server constructs a standard 102-byte magic packet (`6×0xFF + 16×MAC`) and broadcasts it over UDP (`SO_BROADCAST`) to each target private IPv4 `/24` directed broadcast `:9` plus `255.255.255.255:9`. Replies `wol_ack` (`ok = true, method = "server"`) on success or `wol_ack` (`ok = false, method = "none", code = "wol_send_failed"`) on failure.
+  5. **No relay peer available**: replies `wol_ack` (`ok = false, method = "none", code = "wol_no_relay_peer"`).
 
 #### `wol_relay` (Server -> Same-Account Online LAN Peer)
 
@@ -622,8 +627,25 @@ Sent by the server to an eligible online same-account LAN peer instructing it to
 }
 ```
 
-- `method`: one of `"already_online"`, `"lan_peer"`, `"server"`, or `"none"`.
+- `method`: one of `"already_online"`, `"lan_peer"`, `"self_lan"`, `"server"`, or `"none"`.
+- `mac_addr` / `target_lan_addrs` (optional, omitted unless `method == "self_lan"`): populated solely when authorizing an authenticated same-LAN caller to perform a local magic-packet broadcast.
 - `code` (optional string, omitted on success): `snake_case` wire alias from `generated::error_codes::wire::*` (`wol_disabled`, `wol_no_relay_peer`, `wol_send_failed`, `rate_limited`, `unauthorized`, `forbidden`, `device_not_found`, `device_disabled`, `invalid_input`).
+
+#### Remote Power Control (`power_action_request` / `power_action` / `power_action_ack` / `power_action_cancel` / `power_action_status`)
+
+Enables an authenticated same-account controller to request a remote `reboot` or `shutdown` on an online target device without first establishing a desktop session.
+
+- **`power_action_request` (Client -> Server)**: `{ "type": "power_action_request", "request_id": "pwr-...", "target_device_id": "987654321", "action": "reboot" | "shutdown", "delay_secs": 15, "force": false }` (`delay_secs` validated `<= 300`).
+- **Server security gates**:
+  1. Caller MUST be authenticated (`owner_user_id = Some(uid)`), registered, not disabled, and own its device.
+  2. Per-caller bounded sliding window (5 req / 30s) evaluated before DB reads.
+  3. Self-targeting (`target_device_id == caller_device_id`) is rejected with `power_self_target`.
+  4. Target MUST belong to the exact same `owner_user_id`, not be disabled, have `allow_remote_control == true` (else `remote_control_disabled`), be online (else `peer_offline`), and report `power_control_capable == true` (else immediate `power_unsupported` before consuming target rate limit).
+  5. Per-target bounded sliding window (1 req / 15s), duplicate in-flight `request_id` rejection, bounded `pending_power_actions` (`MAX = 2048`), and `audit_log` recording (`device.power_action` / `device.power_action_cancel`).
+- **`power_action` (Server -> Target Host)**: `{ "type": "power_action", "request_id": "...", "requester_device_id": "...", "requester_hostname": "...", "action": "reboot" | "shutdown", "delay_secs": 15, "force": false }`.
+- **`power_action_ack` (Target Host -> Server -> Caller)**: `{ "type": "power_action_ack", "request_id": "...", "target_device_id": "...", "ok": true, "status": "scheduled" | "executing" | "rejected", "effective_delay_secs": 15, "code": null, "message": "..." }`. Pending requests time out after 15s (`network_timeout`) if unacknowledged; once `executing` or `rejected`, the server removes the pending entry so subsequent OS reboot disconnects never emit spurious `peer_offline` errors.
+- **`power_action_cancel` (Caller -> Server -> Target Host)**: `{ "type": "power_action_cancel", "request_id": "...", "target_device_id": "...", "requester_device_id": "..." }` (strictly bound to `(requester_device_id, requester_conn_id)`).
+- **`power_action_status` (Target Host -> Server -> Caller)**: `{ "type": "power_action_status", "request_id": "...", "target_device_id": "...", "status": "executing" | "cancelled_by_host" | "cancelled_by_controller" | "failed", "code": null, "message": "..." }`.
 
 #### `kicked` (Server -> Client)
 
@@ -788,7 +810,7 @@ All responses — including malformed JSON, body-limit (`413`), and auth (`401`)
 - **CORS (`--cors-origin` / `RC_CORS_ORIGIN`)**:
   - Defaults to same-origin only (no cross-origin allowlist).
   - Accepts comma-separated origin values (e.g. `https://admin.example.com`) or explicit `*` wildcard only when explicitly requested via `--cors-origin '*'`.
-  - Allowed methods: `GET`, `POST`, `DELETE`, `OPTIONS`. Allowed request headers: `Authorization`, `Content-Type`.
+  - Allowed methods: `GET`, `POST`, `PATCH`, `DELETE`, `OPTIONS`. Allowed request headers: `Authorization`, `Content-Type`, `X-RC-Device-Id`.
 
 ### 5.2 Endpoints
 
@@ -938,7 +960,7 @@ Note: `total` equals `devices.len()` (page length), while `total_count` is the t
 - **Split-port (`--web-addr` / `RC_WEB_ADDR` set)**: `:21118` switches to `RouterMode::ClientApiOnly` (retaining only public client routes, restricted user routes, and full user routes; admin routes and SPA static files return `404`), while `--web-addr` serves plain-HTTP `RouterMode::WebAdminOnly` (`RC_WEB_DIR` SPA static files + `/api/v1/health`, `/api/v1/pki/ca`, `/api/v1/auth/{login,refresh,logout,change-password}`, `/api/v1/me`, and all Admin routes).
 - **Public**: `GET /api/v1/health`, `GET /api/v1/pki/ca`, `POST /api/v1/devices/register`, `GET /api/v1/auth/config`, `POST /api/v1/auth/register` (gated by `allow_registration`; optionally accepts `cpu_model`, `mac_address`, `total_memory_mb`, `os_version`, `gpu_model` when binding a device), `POST /api/v1/auth/login` (optionally accepts the same hardware metadata fields when binding a device), `POST /api/v1/auth/refresh`.
 - **Restricted User (allowed before password change)**: `GET /api/v1/me`, `POST /api/v1/auth/logout` (accepts Bearer token or `refresh_token` fallback with explicit `device_id` ownership pre-check via `verify_explicit_device_owner`), `POST /api/v1/auth/change-password` (revokes other sessions and kicks signaling/relay peers).
-- **Full User**: `GET /api/v1/me/devices` (returns `MyDeviceView` including `allow_remote_assist`, `allow_remote_control`, `wol_capable`, `active_controllers`, `in_session` reflecting `!active_controllers.is_empty() || relay_in_session`, and hardware metadata `cpu_model`, `mac_address` — falling back to normalized `mac_addr` when `mac_address` is empty — `total_memory_mb`, `os_version`, `gpu_model`), `POST /api/v1/me/devices/bind` (atomic ownership transfer via `bind_device_to_user_with_prev`; optionally accepts `cpu_model`, `mac_address`, `total_memory_mb`, `os_version`, `gpu_model`), `PATCH /api/v1/me/devices/{id}` (accepts optional `alias`, `allow_remote_assist`, and `allow_remote_control`; persists updates, syncs in-memory peer policy, and broadcasts `device_status_changed` to same-account online peers including the target device itself), `DELETE /api/v1/me/devices/{id}`, `POST /api/v1/certs/issue` (CSR verification -> 7-day device cert with URI SAN `urn:rabbitcontrol:user:{user_id}:device:{device_id}`).
+- **Full User**: `GET /api/v1/me/devices` (accepts optional `X-RC-Device-Id` header validated to be an online peer owned by the authenticated user; returns `MyDeviceView` including `allow_remote_assist`, `allow_remote_control`, `wol_capable`, `wol_reachable`, `wol_reachability_reason`, `power_control_capable`, `last_lan_addrs`, `active_controllers`, `in_session` reflecting `!active_controllers.is_empty() || relay_in_session`, and hardware metadata `cpu_model`, `mac_address` — falling back to normalized `mac_addr` when `mac_address` is empty — `total_memory_mb`, `os_version`, `gpu_model`), `POST /api/v1/me/devices/bind` (atomic ownership transfer via `bind_device_to_user_with_prev`; optionally accepts `cpu_model`, `mac_address`, `total_memory_mb`, `os_version`, `gpu_model`), `PATCH /api/v1/me/devices/{id}` (accepts optional `alias`, `allow_remote_assist`, and `allow_remote_control`; persists updates, syncs in-memory peer policy, and broadcasts `device_status_changed` to same-account online peers including the target device itself), `DELETE /api/v1/me/devices/{id}`, `POST /api/v1/certs/issue` (CSR verification -> 7-day device cert with URI SAN `urn:rabbitcontrol:user:{user_id}:device:{device_id}`).
 - **Admin**: `GET / PATCH /api/v1/admin/settings` (`allow_registration`, `updated_at`), `GET / POST /api/v1/admin/users`, `PATCH / DELETE /api/v1/admin/users/{id}`, `GET /api/v1/stats`, `GET /api/v1/devices` (returns `DeviceView` including `allow_remote_assist`, `allow_remote_control`, `wol_capable`, `active_controllers`, `in_session` reflecting `!active_controllers.is_empty() || relay_in_session`, and `cpu_model`, `mac_address`, `total_memory_mb`, `os_version`, `gpu_model`), `GET / DELETE /api/v1/sessions`, `DELETE /api/v1/devices/{id}`.
 
 ### 7.3 Signaling Extensions (`:21116`) & Two-Layer Remote Control Policy
@@ -977,7 +999,7 @@ Note: `total` equals `devices.len()` (page length), while `total_count` is the t
   - REST API (`:21118` / `--web-addr`) preserves HTTP status codes and JSON body `{"error": "<wire_snake_case>", "message": "<detail>"}`.
   - TCP signaling (`:21116`) preserves `{"type": "error", "code": "<wire_snake_case>", "message": "<detail>"}` and `{"type": "kicked", "reason": "<wire_snake_case>"}`.
 - **No spelling drift**: `backend/src/api.rs` and `backend/src/signal.rs` emit wire codes exclusively via `crate::generated::error_codes::wire::*` constants, guarded by unit tests asserting every emitted REST and signaling code exists in `WIRE_ALIAS_MAP` and resolves through `canonical_for_wire`.
-- **Canonical normalization on clients & Admin Web**: Clients and Admin Web (`web/src/utils/errorDisplay.ts`) normalize incoming `snake_case` wire aliases (including client-side codes such as `network_error` and `auth_superseded`, and in-session/takeover codes `target_in_session` → `signal.target_in_session` and `session_preempted` / `preempted` → `session.preempted`; currently `118` canonical codes / `130` wire aliases in `TokenBoom/rabbitcontrol-spec`) to canonical dot-separated codes (e.g. `invalid_credentials` → `auth.invalid_credentials`, `target_in_session` → `signal.target_in_session`, `session_preempted` → `session.preempted`, `network_error` → `network.unreachable`, `auth_superseded` → `auth.superseded`) to render structured localized Chinese titles, messages, and remediation suggestions instead of raw English server details.
+- **Canonical normalization on clients & Admin Web**: Clients and Admin Web (`web/src/utils/errorDisplay.ts`) normalize incoming `snake_case` wire aliases (including client-side codes such as `network_error` and `auth_superseded`, and in-session/takeover codes `target_in_session` → `signal.target_in_session` and `session_preempted` / `preempted` → `session.preempted`; currently `126` canonical codes / `139` wire aliases in `TokenBoom/rabbitcontrol-spec` v1.0.3) to canonical dot-separated codes (e.g. `invalid_credentials` → `auth.invalid_credentials`, `target_in_session` → `signal.target_in_session`, `session_preempted` → `session.preempted`, `network_error` → `network.unreachable`, `auth_superseded` → `auth.superseded`) to render structured localized Chinese titles, messages, and remediation suggestions instead of raw English server details.
 
 ---
 

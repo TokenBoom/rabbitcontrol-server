@@ -10,12 +10,14 @@ use crate::store::{
 use super::codec_udp::{canonical_ip, update_smoothed_rtt_ms};
 use super::connect::{ConnectRequestParams, RelayAllocParams, TcpPunchOfferParams};
 use super::hub::SignalHub;
+use super::power::{PowerActionAckParams, PowerActionRequestParams, PowerActionStatusParams};
 use super::state::{apply_peer_nat_update, PeerCancel};
 use super::types::SignalMsg;
 use super::validation::{
     validate_lan_addrs, validate_optional_signal_mac_addr, validate_optional_signal_mac_address,
     validate_optional_signal_text, validate_optional_signal_total_memory_mb,
 };
+use std::sync::Arc;
 
 struct HeartbeatParams {
     lan_addrs: Vec<String>,
@@ -38,6 +40,7 @@ struct AssistStateRawParams {
     total_memory_mb: Option<u64>,
     os_version: Option<String>,
     gpu_model: Option<String>,
+    power_control_capable: Option<bool>,
 }
 
 struct ValidatedAssistUpdate {
@@ -50,6 +53,7 @@ struct ValidatedAssistUpdate {
     clean_total_memory_mb: Option<u64>,
     clean_os_version: Option<String>,
     clean_gpu_model: Option<String>,
+    power_control_capable: Option<bool>,
     has_hardware_update: bool,
 }
 
@@ -85,11 +89,12 @@ fn validate_assist_state_params(
         && params.allow_remote_control.is_none()
         && normalized_mac.is_none()
         && params.wol_enabled.is_none()
+        && params.power_control_capable.is_none()
         && !has_hardware_update
     {
         return Err((
             err_code::INVALID_PAYLOAD,
-            "at least one policy, Wake-on-LAN, or hardware metadata field is required".into(),
+            "at least one policy, Wake-on-LAN, power capability, or hardware metadata field is required".into(),
         ));
     }
 
@@ -103,13 +108,14 @@ fn validate_assist_state_params(
         clean_total_memory_mb,
         clean_os_version,
         clean_gpu_model,
+        power_control_capable: params.power_control_capable,
         has_hardware_update,
     })
 }
 
 impl SignalHub {
     pub(super) async fn handle_peer_message(
-        &self,
+        self: &Arc<Self>,
         device_id: &str,
         conn_id: u64,
         cancel: &PeerCancel,
@@ -160,6 +166,7 @@ impl SignalHub {
                 total_memory_mb,
                 os_version,
                 gpu_model,
+                power_control_capable,
             } => {
                 self.handle_update_assist_state(
                     device_id,
@@ -176,6 +183,7 @@ impl SignalHub {
                         total_memory_mb,
                         os_version,
                         gpu_model,
+                        power_control_capable,
                     },
                 )
                 .await;
@@ -295,6 +303,7 @@ impl SignalHub {
             SignalMsg::WolRequest {
                 request_id,
                 target_device_id,
+                supports_self_lan,
             } => {
                 self.handle_wol_request(
                     device_id,
@@ -303,6 +312,96 @@ impl SignalHub {
                     self_tx,
                     request_id,
                     target_device_id,
+                    supports_self_lan,
+                )
+                .await;
+            }
+
+            SignalMsg::PowerActionRequest {
+                request_id,
+                target_device_id,
+                action,
+                delay_secs,
+                force,
+            } => {
+                self.handle_power_action_request(
+                    device_id,
+                    conn_id,
+                    cancel,
+                    self_tx,
+                    PowerActionRequestParams {
+                        request_id,
+                        target_device_id,
+                        action,
+                        delay_secs,
+                        force,
+                    },
+                )
+                .await;
+            }
+
+            SignalMsg::PowerActionAck {
+                request_id,
+                target_device_id,
+                ok,
+                status,
+                effective_delay_secs,
+                code,
+                message,
+            } => {
+                self.handle_power_action_ack(
+                    device_id,
+                    conn_id,
+                    cancel,
+                    self_tx,
+                    PowerActionAckParams {
+                        request_id,
+                        target_device_id,
+                        ok,
+                        status,
+                        effective_delay_secs,
+                        code,
+                        message,
+                    },
+                )
+                .await;
+            }
+
+            SignalMsg::PowerActionCancel {
+                request_id,
+                target_device_id,
+                ..
+            } => {
+                self.handle_power_action_cancel(
+                    device_id,
+                    conn_id,
+                    cancel,
+                    self_tx,
+                    request_id,
+                    target_device_id,
+                )
+                .await;
+            }
+
+            SignalMsg::PowerActionStatus {
+                request_id,
+                target_device_id,
+                status,
+                code,
+                message,
+            } => {
+                self.handle_power_action_status(
+                    device_id,
+                    conn_id,
+                    cancel,
+                    self_tx,
+                    PowerActionStatusParams {
+                        request_id,
+                        target_device_id,
+                        status,
+                        code,
+                        message,
+                    },
                 )
                 .await;
             }
@@ -693,6 +792,9 @@ impl SignalHub {
                     }
                     if let Some(wol_cap) = refreshed_wol_capable {
                         peer.wol_capable = wol_cap;
+                    }
+                    if let Some(power_cap) = update.power_control_capable {
+                        peer.power_control_capable = power_cap;
                     }
                     if let Some(ref cpu) = update.clean_cpu_model {
                         peer.cpu_model = cpu.clone();

@@ -101,6 +101,7 @@ fn wol_magic_packet_102b_format_and_broadcast_targets() {
         allow_remote_assist: false,
         allow_remote_control: true,
         wol_capable: true,
+        power_control_capable: false,
     })
     .unwrap();
     assert!(status_json.contains("\"wol_capable\":true"));
@@ -166,6 +167,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -179,6 +181,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
         &SignalMsg::WolRequest {
             request_id: Some("unauth-1".into()),
             target_device_id: "123456789".into(),
+            supports_self_lan: false,
         },
     )
     .await
@@ -241,6 +244,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -279,6 +283,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -326,6 +331,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -341,6 +347,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
         &SignalMsg::WolRequest {
             request_id: Some("cross-1".into()),
             target_device_id: target_id.clone(),
+            supports_self_lan: false,
         },
     )
     .await
@@ -362,6 +369,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
         &SignalMsg::WolRequest {
             request_id: Some("missing-1".into()),
             target_device_id: "999999999".into(),
+            supports_self_lan: false,
         },
     )
     .await
@@ -381,6 +389,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
         &SignalMsg::WolRequest {
             request_id: Some("bad-id".into()),
             target_device_id: "abc".into(),
+            supports_self_lan: false,
         },
     )
     .await
@@ -401,6 +410,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
         &SignalMsg::WolRequest {
             request_id: Some("dis-1".into()),
             target_device_id: target_id.clone(),
+            supports_self_lan: false,
         },
     )
     .await
@@ -428,6 +438,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
             total_memory_mb: None,
             os_version: None,
             gpu_model: None,
+            power_control_capable: None,
         },
     )
     .await
@@ -447,6 +458,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
         &SignalMsg::WolRequest {
             request_id: Some("rl-1".into()),
             target_device_id: target_id.clone(),
+            supports_self_lan: false,
         },
     )
     .await
@@ -470,6 +482,7 @@ async fn wol_signaling_auth_cross_account_disabled_online_and_rate_limit() {
         &SignalMsg::WolRequest {
             request_id: Some("online-1".into()),
             target_device_id: target_id.clone(),
+            supports_self_lan: false,
         },
     )
     .await
@@ -594,6 +607,7 @@ async fn wol_signaling_lan_peer_relay_and_no_relay_peer() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -633,6 +647,7 @@ async fn wol_signaling_lan_peer_relay_and_no_relay_peer() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -672,6 +687,7 @@ async fn wol_signaling_lan_peer_relay_and_no_relay_peer() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -692,6 +708,7 @@ async fn wol_signaling_lan_peer_relay_and_no_relay_peer() {
         &SignalMsg::WolRequest {
             request_id: Some("nopeer-1".into()),
             target_device_id: target_no_peer.device_id.clone(),
+            supports_self_lan: false,
         },
     )
     .await
@@ -713,6 +730,7 @@ async fn wol_signaling_lan_peer_relay_and_no_relay_peer() {
         &SignalMsg::WolRequest {
             request_id: Some("relay-42".into()),
             target_device_id: target_with_peer.device_id.clone(),
+            supports_self_lan: false,
         },
     )
     .await
@@ -891,6 +909,7 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -982,6 +1001,7 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -1004,6 +1024,7 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
             total_memory_mb: None,
             os_version: None,
             gpu_model: None,
+            power_control_capable: None,
         },
     )
     .await
@@ -1020,6 +1041,7 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
             &SignalMsg::WolRequest {
                 request_id: Some(format!("enum-{idx}")),
                 target_device_id: (*target).into(),
+                supports_self_lan: false,
             },
         )
         .await
@@ -1039,6 +1061,7 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
         &SignalMsg::WolRequest {
             request_id: Some("enum-3".into()),
             target_device_id: "333333333".into(),
+            supports_self_lan: false,
         },
     )
     .await
@@ -1072,6 +1095,7 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
             allow_remote_assist: false,
             allow_remote_control: true,
             wol_capable: false,
+            power_control_capable: false,
             hostname: "office-pc".into(),
             alias: String::new(),
             os: "macos".into(),
@@ -1099,6 +1123,7 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
         &SignalMsg::WolRequest {
             request_id: Some("cross-site-1".into()),
             target_device_id: bound_dev.device_id.clone(),
+            supports_self_lan: false,
         },
     )
     .await
@@ -1124,4 +1149,359 @@ async fn wol_regressions_anon_heartbeat_protection_caller_rate_limit_and_empty_m
     drop(caller);
     hub.shutdown_all().await;
     let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn wol_self_lan_two_device_wake_legacy_compat_and_reachability() {
+    use crate::signal::{sanitize_private_lan_ips, WOL_METHOD_SELF_LAN};
+
+    let store = Arc::new(MemoryDeviceStore::new());
+    let ephemeral = Arc::new(MemoryEphemeralStore::new());
+    let auth_authority = Arc::new(AuthAuthority::load_or_create(store.as_ref()).await.unwrap());
+    let (alice_id, alice_token) =
+        create_test_authed_user(&store, &auth_authority, "alice-selflan@example.com").await;
+
+    let hub = Arc::new(SignalHub::with_auth(
+        store.clone(),
+        ephemeral.clone(),
+        auth_authority.clone(),
+        SignalConfig::default(),
+    ));
+
+    // Offline target on 192.168.50.20 (with public IP + port stripped).
+    let target = store
+        .register_or_get(RegisterInput {
+            device_key: "dk-selflan-target".into(),
+            hostname: "Home-Desktop".into(),
+            os: "windows".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .bind_device_to_user(&target.device_id, alice_id, None, None)
+        .await
+        .unwrap();
+    store
+        .update_device_wol_state(
+            &target.device_id,
+            Some(alice_id),
+            Some("aa:bb:cc:dd:ee:42"),
+            Some(true),
+            Some(&[
+                "192.168.50.20:50000".into(),
+                "192.168.50.20:50001".into(),
+                "8.8.8.8:50000".into(),
+                "127.0.0.1:50000".into(),
+            ]),
+            Some("127.0.0.1"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        sanitize_private_lan_ips(&[
+            "192.168.50.20:50000".into(),
+            "192.168.50.20:50001".into(),
+            "8.8.8.8:50000".into(),
+            "127.0.0.1:50000".into(),
+        ]),
+        vec!["192.168.50.20".to_string()]
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hub_srv = hub.clone();
+    let srv_task = tokio::spawn(async move {
+        let _ = hub_srv.serve_tcp_signaling_on_listener(listener).await;
+    });
+
+    // Only 1 online peer (caller itself) on the same LAN 192.168.50.0/24.
+    let mut caller = TcpStream::connect(addr).await.unwrap();
+    write_signal_frame(
+        &mut caller,
+        &SignalMsg::Register {
+            device_id: None,
+            device_key: "dk-selflan-caller".into(),
+            hostname: "Home-Laptop".into(),
+            os: "macos".into(),
+            app_version: "0.2.91".into(),
+            arch: "arm64".into(),
+            cpu_model: String::new(),
+            mac_address: String::new(),
+            total_memory_mb: 0,
+            os_version: String::new(),
+            gpu_model: String::new(),
+            device_group: String::new(),
+            lan_addrs: vec!["192.168.50.10:50000".into()],
+            access_token: Some(alice_token.clone()),
+            device_pubkey: None,
+            allow_remote_assist: Some(false),
+            allow_remote_control: Some(true),
+            mac_addr: None,
+            wol_enabled: None,
+            nat_type: None,
+            nat_port_delta: None,
+            nat_port_range: None,
+            nat_filtering: None,
+            rcp2_v2: false,
+            tcp_punch: false,
+            power_control_capable: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let caller_id = match read_signal_frame(&mut caller).await.unwrap().unwrap() {
+        SignalMsg::Registered { device_id, .. } => device_id,
+        other => panic!("expected Registered, got {other:?}"),
+    };
+    store
+        .bind_device_to_user(&caller_id, alice_id, None, None)
+        .await
+        .unwrap();
+
+    // Reachability evaluation returns self_lan when verified caller matches.
+    let target_rec = store.get_by_id(&target.device_id).await.unwrap().unwrap();
+    let reach = hub.evaluate_device_wol_reachability(
+        &target_rec,
+        false,
+        alice_id,
+        Some(caller_id.as_str()),
+    );
+    assert!(reach.reachable);
+    assert_eq!(reach.reason, WOL_METHOD_SELF_LAN);
+
+    // Online target reports reachable=false, reason="online".
+    let reach_online =
+        hub.evaluate_device_wol_reachability(&target_rec, true, alice_id, Some(caller_id.as_str()));
+    assert!(!reach_online.reachable);
+    assert_eq!(reach_online.reason, "online");
+
+    // 1. Legacy caller (`supports_self_lan = false`) must NOT receive `self_lan` false-positive ack.
+    write_signal_frame(
+        &mut caller,
+        &SignalMsg::WolRequest {
+            request_id: Some("legacy-selflan".into()),
+            target_device_id: target.device_id.clone(),
+            supports_self_lan: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_signal_frame(&mut caller).await.unwrap().unwrap(),
+        SignalMsg::WolAck {
+            request_id: Some(ref rid),
+            ok: false,
+            ref method,
+            code: Some(ref c),
+            mac_addr: None,
+            ..
+        } if rid == "legacy-selflan"
+            && method == WOL_METHOD_NONE
+            && c == err_code::WOL_NO_RELAY_PEER
+    ));
+
+    // 2. Modern caller (`supports_self_lan = true`) receives `self_lan` with mac_addr + sanitized private IPv4.
+    hub.wol_rate_limits.clear();
+    write_signal_frame(
+        &mut caller,
+        &SignalMsg::WolRequest {
+            request_id: Some("modern-selflan".into()),
+            target_device_id: target.device_id.clone(),
+            supports_self_lan: true,
+        },
+    )
+    .await
+    .unwrap();
+    match read_signal_frame(&mut caller).await.unwrap().unwrap() {
+        SignalMsg::WolAck {
+            request_id,
+            ok,
+            method,
+            code,
+            mac_addr,
+            target_lan_addrs,
+            ..
+        } => {
+            assert_eq!(request_id.as_deref(), Some("modern-selflan"));
+            assert!(ok);
+            assert_eq!(method, WOL_METHOD_SELF_LAN);
+            assert!(code.is_none());
+            assert_eq!(mac_addr.as_deref(), Some("aa:bb:cc:dd:ee:42"));
+            assert_eq!(target_lan_addrs, vec!["192.168.50.20".to_string()]);
+        }
+        other => panic!("expected self_lan WolAck, got {other:?}"),
+    }
+
+    drop(caller);
+    hub.shutdown_all().await;
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn wol_reachability_cross_site_disabled_lan_peer_and_server_reasons() {
+    use crate::signal::{WOL_METHOD_LAN_PEER, WOL_METHOD_SELF_LAN, WOL_METHOD_SERVER};
+
+    let store = Arc::new(MemoryDeviceStore::new());
+    let ephemeral = Arc::new(MemoryEphemeralStore::new());
+    let auth_authority = Arc::new(AuthAuthority::load_or_create(store.as_ref()).await.unwrap());
+    let (alice_id, _) =
+        create_test_authed_user(&store, &auth_authority, "alice-wol-matrix@example.com").await;
+
+    let hub = Arc::new(SignalHub::with_auth(
+        store.clone(),
+        ephemeral.clone(),
+        auth_authority.clone(),
+        SignalConfig::default(),
+    ));
+
+    let target = store
+        .register_or_get(RegisterInput {
+            device_key: "dk-wol-matrix-target".into(),
+            hostname: "Home-PC".into(),
+            os: "windows".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .bind_device_to_user(&target.device_id, alice_id, None, None)
+        .await
+        .unwrap();
+    store
+        .update_device_wol_state(
+            &target.device_id,
+            Some(alice_id),
+            Some("aa:bb:cc:dd:ee:99"),
+            Some(true),
+            Some(&["192.168.1.20:50000".into()]),
+            Some("203.0.113.10"),
+        )
+        .await
+        .unwrap();
+    let target_rec = store.get_by_id(&target.device_id).await.unwrap().unwrap();
+
+    // 1. Cross-site peer (distinct routable public IP sharing 192.168.1.0/24) -> no_relay_peer.
+    let (office_tx, _office_rx) = mpsc::channel::<SignalMsg>(8);
+    hub.peers.insert(
+        "500000001".into(),
+        ActivePeer {
+            conn_id: 1,
+            tx: office_tx,
+            cancel: PeerCancel::new(),
+            lan_addrs: vec!["192.168.1.99:50000".into()],
+            remote_addr: "198.51.100.77:55555".parse().unwrap(),
+            connected_at: Utc::now(),
+            owner_user_id: Some(alice_id),
+            device_pubkey: String::new(),
+            allow_remote_assist: false,
+            allow_remote_control: true,
+            wol_capable: false,
+            power_control_capable: false,
+            hostname: "office".into(),
+            alias: String::new(),
+            os: "macos".into(),
+            app_version: String::new(),
+            arch: String::new(),
+            cpu_model: String::new(),
+            mac_address: String::new(),
+            total_memory_mb: 0,
+            os_version: String::new(),
+            gpu_model: String::new(),
+            udp_probe_token: None,
+            nat_type: None,
+            nat_port_delta: None,
+            nat_port_range: None,
+            nat_filtering: None,
+            smoothed_rtt_ms: None,
+            rcp2_v2: false,
+            tcp_punch: false,
+            active_controllers: Vec::new(),
+            active_controllers_updated_at: None,
+        },
+    );
+    let r_cross =
+        hub.evaluate_device_wol_reachability(&target_rec, false, alice_id, Some("500000001"));
+    assert!(!r_cross.reachable);
+    assert_eq!(r_cross.reason, "no_relay_peer");
+
+    // 2. Same-site peer as caller -> self_lan; as another peer -> lan_peer.
+    let (home_tx, _home_rx) = mpsc::channel::<SignalMsg>(8);
+    hub.peers.insert(
+        "500000002".into(),
+        ActivePeer {
+            conn_id: 2,
+            tx: home_tx,
+            cancel: PeerCancel::new(),
+            lan_addrs: vec!["192.168.1.50:50000".into()],
+            remote_addr: "203.0.113.10:55556".parse().unwrap(),
+            connected_at: Utc::now(),
+            owner_user_id: Some(alice_id),
+            device_pubkey: String::new(),
+            allow_remote_assist: false,
+            allow_remote_control: true,
+            wol_capable: false,
+            power_control_capable: false,
+            hostname: "home".into(),
+            alias: String::new(),
+            os: "macos".into(),
+            app_version: String::new(),
+            arch: String::new(),
+            cpu_model: String::new(),
+            mac_address: String::new(),
+            total_memory_mb: 0,
+            os_version: String::new(),
+            gpu_model: String::new(),
+            udp_probe_token: None,
+            nat_type: None,
+            nat_port_delta: None,
+            nat_port_range: None,
+            nat_filtering: None,
+            smoothed_rtt_ms: None,
+            rcp2_v2: false,
+            tcp_punch: false,
+            active_controllers: Vec::new(),
+            active_controllers_updated_at: None,
+        },
+    );
+    let r_self =
+        hub.evaluate_device_wol_reachability(&target_rec, false, alice_id, Some("500000002"));
+    assert!(r_self.reachable);
+    assert_eq!(r_self.reason, WOL_METHOD_SELF_LAN);
+
+    let r_peer =
+        hub.evaluate_device_wol_reachability(&target_rec, false, alice_id, Some("500000001"));
+    assert!(r_peer.reachable);
+    assert_eq!(r_peer.reason, WOL_METHOD_LAN_PEER);
+
+    // 3. Disabled target always returns reachable=false, reason="device_disabled".
+    let mut disabled_rec = target_rec.clone();
+    disabled_rec.disabled = true;
+    let r_disabled =
+        hub.evaluate_device_wol_reachability(&disabled_rec, false, alice_id, Some("500000002"));
+    assert!(!r_disabled.reachable);
+    assert_eq!(r_disabled.reason, "device_disabled");
+
+    // 4. WoL-disabled target returns wol_disabled.
+    let mut nowol_rec = target_rec.clone();
+    nowol_rec.wol_enabled = false;
+    let r_nowol =
+        hub.evaluate_device_wol_reachability(&nowol_rec, false, alice_id, Some("500000002"));
+    assert!(!r_nowol.reachable);
+    assert_eq!(r_nowol.reason, "wol_disabled");
+
+    // 5. allow_server_wol=true fallback returns reason="server" when no LAN peer exists.
+    let srv_hub = SignalHub::with_auth(
+        store,
+        ephemeral,
+        auth_authority,
+        SignalConfig {
+            allow_server_wol: true,
+            ..SignalConfig::default()
+        },
+    );
+    let r_server = srv_hub.evaluate_device_wol_reachability(&target_rec, false, alice_id, None);
+    assert!(r_server.reachable);
+    assert_eq!(r_server.reason, WOL_METHOD_SERVER);
 }

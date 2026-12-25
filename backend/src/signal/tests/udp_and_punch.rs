@@ -54,6 +54,7 @@ async fn udp_probe_listener_roundtrip_stores_public_addr() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -158,6 +159,7 @@ async fn h4_udp_spoof_offline_invalid_id_and_ip_mismatch_rejected() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -401,6 +403,7 @@ async fn rcsp_v2_cross_ip_token_verification_and_alt_port_no_overwrite() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -588,6 +591,7 @@ async fn dual_stack_udp_and_nat_fields_propagate_in_punch_coord() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -627,6 +631,7 @@ async fn dual_stack_udp_and_nat_fields_propagate_in_punch_coord() {
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -807,6 +812,7 @@ async fn rcsp_v2_ipv4_then_ipv6_keeps_legacy_punch_coord_ipv4_while_preserving_d
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -855,6 +861,7 @@ async fn rcsp_v2_ipv4_then_ipv6_keeps_legacy_punch_coord_ipv4_while_preserving_d
             nat_filtering: None,
             rcp2_v2: false,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await

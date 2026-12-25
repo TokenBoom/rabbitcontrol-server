@@ -107,6 +107,7 @@ fn legacy_wire_frames_without_allow_remote_control_deserialize_cleanly() {
             total_memory_mb: None,
             os_version: None,
             gpu_model: None,
+            power_control_capable: None,
         }
     );
 
@@ -124,6 +125,7 @@ fn legacy_wire_frames_without_allow_remote_control_deserialize_cleanly() {
             total_memory_mb: None,
             os_version: None,
             gpu_model: None,
+            power_control_capable: None,
         }
     );
 
@@ -142,6 +144,7 @@ fn legacy_wire_frames_without_allow_remote_control_deserialize_cleanly() {
             total_memory_mb: None,
             os_version: None,
             gpu_model: None,
+            power_control_capable: None,
         }
     );
 
@@ -179,6 +182,7 @@ fn all_signal_emitted_wire_codes_exist_in_spec() {
         (err_code::INVALID_FRAME, "invalid_frame"),
         (err_code::INVALID_INPUT, "invalid_input"),
         (err_code::INVALID_PAYLOAD, "invalid_payload"),
+        (err_code::NETWORK_TIMEOUT, "network_timeout"),
         (
             err_code::PASSWORD_CHANGE_REQUIRED,
             "password_change_required",
@@ -187,6 +191,13 @@ fn all_signal_emitted_wire_codes_exist_in_spec() {
         (err_code::PEER_DISABLED, "peer_disabled"),
         (err_code::PEER_NOT_FOUND, "peer_not_found"),
         (err_code::PEER_OFFLINE, "peer_offline"),
+        (err_code::POWER_BUSY, "power_busy"),
+        (err_code::POWER_CANCELLED, "power_cancelled"),
+        (err_code::POWER_DISABLED, "power_disabled"),
+        (err_code::POWER_FAILED, "power_failed"),
+        (err_code::POWER_PERMISSION_DENIED, "power_permission_denied"),
+        (err_code::POWER_SELF_TARGET, "power_self_target"),
+        (err_code::POWER_UNSUPPORTED, "power_unsupported"),
         (err_code::RATE_LIMITED, "rate_limited"),
         (err_code::REGISTER_FAILED, "register_failed"),
         (err_code::RELAY_CAPACITY_EXCEEDED, "relay_capacity_exceeded"),

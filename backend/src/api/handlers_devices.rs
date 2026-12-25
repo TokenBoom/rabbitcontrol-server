@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use tracing::warn;
 
 use crate::generated::error_codes::wire as err_code;
 use crate::pki::PkiError;
+use crate::signal::sanitize_private_lan_ips;
 use crate::store::{format_device_id, is_valid_device_id, normalize_device_id};
 
 use super::dto::{
@@ -22,7 +23,17 @@ use super::state::{api_error, map_store_error, ApiJson, AppState, AuthenticatedU
 pub(super) async fn get_my_devices(
     State(state): State<AppState>,
     Extension(authed): Extension<AuthenticatedUser>,
+    headers: HeaderMap,
 ) -> Response {
+    let verified_caller_device_id = headers
+        .get("x-rc-device-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            state
+                .signal_hub
+                .verified_online_owner_device_id(raw, authed.user.id)
+        });
+
     let records = match state.auth_store.list_user_devices(authed.user.id).await {
         Ok(list) => list,
         Err(err) => return map_store_error(err, "list_user_devices"),
@@ -71,6 +82,15 @@ pub(super) async fn get_my_devices(
         };
 
         let wol_capable = rec.wol_capable();
+        let wol_reach = state.signal_hub.evaluate_device_wol_reachability(
+            &rec,
+            online,
+            authed.user.id,
+            verified_caller_device_id.as_deref(),
+        );
+        let power_control_capable =
+            online && state.signal_hub.peer_power_control_capable(&rec.device_id);
+        let last_lan_addrs = sanitize_private_lan_ips(&rec.last_lan_addrs);
         let mac_address = rec.effective_mac_address();
         devices.push(MyDeviceView {
             formatted_id: format_device_id(&rec.device_id),
@@ -89,6 +109,9 @@ pub(super) async fn get_my_devices(
             allow_remote_assist: rec.allow_remote_assist,
             allow_remote_control: rec.allow_remote_control,
             wol_capable,
+            wol_reachable: wol_reach.reachable,
+            wol_reachability_reason: wol_reach.reason.to_string(),
+            power_control_capable,
             disabled: rec.disabled,
             online,
             in_session,
@@ -96,6 +119,7 @@ pub(super) async fn get_my_devices(
             status: status.to_string(),
             public_udp_addr,
             lan_addrs,
+            last_lan_addrs,
             bound_at: rec.bound_at,
             created_at: rec.created_at,
             last_seen_at: rec.last_seen_at,

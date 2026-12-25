@@ -751,3 +751,274 @@ fn auth_rate_limiter_cleanup_expired_at_reclaims_and_shrinks_without_weakening_a
     assert_eq!(reclaimed, 201 + 201);
     assert_eq!(limiter.tracked_capacities(), (0, 0));
 }
+
+#[tokio::test]
+async fn me_devices_exposes_wol_reachability_last_lan_addrs_power_cap_and_rejects_foreign_device_header(
+) {
+    use crate::signal::{read_signal_frame, write_signal_frame, SignalMsg};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let store = Arc::new(MemoryDeviceStore::new());
+    let ephemeral = Arc::new(MemoryEphemeralStore::new());
+    let auth_authority = Arc::new(AuthAuthority::load_or_create(store.as_ref()).await.unwrap());
+    let pki_authority = Arc::new(PkiAuthority::load_or_create(store.as_ref()).await.unwrap());
+    let settings_cache = Arc::new(SettingsCache::new(store.clone(), ephemeral.clone()));
+    let signal_hub = Arc::new(SignalHub::with_auth(
+        store.clone(),
+        ephemeral.clone(),
+        auth_authority.clone(),
+        SignalConfig::default(),
+    ));
+    let relay_server = Arc::new(RelayServer::new(
+        store.clone(),
+        ephemeral.clone(),
+        RelayConfig::default(),
+    ));
+
+    let alice = store
+        .create_user(CreateUserInput {
+            email: "alice-reach@example.com".into(),
+            display_name: "Alice".into(),
+            password_hash: "hash".into(),
+            role: crate::store::ROLE_USER.into(),
+            status: STATUS_ACTIVE.into(),
+            must_change_password: false,
+        })
+        .await
+        .unwrap();
+    let alice_sess = store
+        .create_user_session(CreateSessionInput {
+            user_id: alice.id,
+            device_id: None,
+            family_id: None,
+            token_hash: format!("{:064x}", 11u128),
+            expires_at: Utc::now() + chrono::Duration::hours(24),
+            client_info: "test".into(),
+        })
+        .await
+        .unwrap();
+    let alice_jwt = auth_authority
+        .issue_access_token_for_user(&alice, alice_sess.id, None, ACCESS_TOKEN_TTL)
+        .unwrap();
+
+    let bob = store
+        .create_user(CreateUserInput {
+            email: "bob-reach@example.com".into(),
+            display_name: "Bob".into(),
+            password_hash: "hash".into(),
+            role: crate::store::ROLE_USER.into(),
+            status: STATUS_ACTIVE.into(),
+            must_change_password: false,
+        })
+        .await
+        .unwrap();
+    let bob_sess = store
+        .create_user_session(CreateSessionInput {
+            user_id: bob.id,
+            device_id: None,
+            family_id: None,
+            token_hash: format!("{:064x}", 22u128),
+            expires_at: Utc::now() + chrono::Duration::hours(24),
+            client_info: "test".into(),
+        })
+        .await
+        .unwrap();
+    let bob_jwt = auth_authority
+        .issue_access_token_for_user(&bob, bob_sess.id, None, ACCESS_TOKEN_TTL)
+        .unwrap();
+
+    // Alice offline WoL target on 192.168.77.20
+    let target = store
+        .register_or_get(RegisterInput {
+            device_key: "dk-reach-target".into(),
+            hostname: "Alice-Desktop".into(),
+            os: "windows".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .bind_device_to_user(&target.device_id, alice.id, None, None)
+        .await
+        .unwrap();
+    store
+        .update_device_wol_state(
+            &target.device_id,
+            Some(alice.id),
+            Some("aa:bb:cc:dd:ee:77"),
+            Some(true),
+            Some(&["192.168.77.20:50000".into(), "8.8.8.8:50000".into()]),
+            Some("127.0.0.1"),
+        )
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sig_addr = listener.local_addr().unwrap();
+    let hub_srv = signal_hub.clone();
+    let srv_task = tokio::spawn(async move {
+        let _ = hub_srv.serve_tcp_signaling_on_listener(listener).await;
+    });
+
+    // Bring Alice caller online on same LAN 192.168.77.10 with power_control_capable=true
+    let mut alice_conn = TcpStream::connect(sig_addr).await.unwrap();
+    write_signal_frame(
+        &mut alice_conn,
+        &SignalMsg::Register {
+            device_id: None,
+            device_key: "dk-reach-caller".into(),
+            hostname: "Alice-Laptop".into(),
+            os: "macos".into(),
+            app_version: "0.2.91".into(),
+            arch: "arm64".into(),
+            cpu_model: String::new(),
+            mac_address: String::new(),
+            total_memory_mb: 0,
+            os_version: String::new(),
+            gpu_model: String::new(),
+            device_group: String::new(),
+            lan_addrs: vec!["192.168.77.10:50000".into()],
+            access_token: Some(alice_jwt.clone()),
+            device_pubkey: None,
+            allow_remote_assist: Some(false),
+            allow_remote_control: Some(true),
+            mac_addr: None,
+            wol_enabled: None,
+            nat_type: None,
+            nat_port_delta: None,
+            nat_port_range: None,
+            nat_filtering: None,
+            rcp2_v2: false,
+            tcp_punch: false,
+            power_control_capable: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    let alice_caller_id = match read_signal_frame(&mut alice_conn).await.unwrap().unwrap() {
+        SignalMsg::Registered { device_id, .. } => device_id,
+        other => panic!("expected Registered, got {other:?}"),
+    };
+    store
+        .bind_device_to_user(&alice_caller_id, alice.id, None, None)
+        .await
+        .unwrap();
+
+    // Bob's offline target also on 192.168.77.30 (same /24 as Alice's online laptop, different owner)
+    let bob_target = store
+        .register_or_get(RegisterInput {
+            device_key: "dk-bob-target".into(),
+            hostname: "Bob-Desktop".into(),
+            os: "windows".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .bind_device_to_user(&bob_target.device_id, bob.id, None, None)
+        .await
+        .unwrap();
+    store
+        .update_device_wol_state(
+            &bob_target.device_id,
+            Some(bob.id),
+            Some("aa:bb:cc:dd:ee:88"),
+            Some(true),
+            Some(&["192.168.77.30:50000".into()]),
+            Some("127.0.0.1"),
+        )
+        .await
+        .unwrap();
+
+    let state = AppState {
+        device_store: store.clone(),
+        auth_store: store.clone(),
+        auth_authority,
+        pki_authority,
+        settings_cache,
+        ephemeral,
+        signal_hub: signal_hub.clone(),
+        relay_server,
+        admin_token: None,
+        endpoints: AdvertisedEndpoints {
+            signal_tcp_addr: "127.0.0.1:21116".into(),
+            udp_probe_addr: "127.0.0.1:21116".into(),
+            udp_probe_alt_addr: None,
+            udp_probe_alt_ip_addr: None,
+            tcp_relay_addr: "127.0.0.1:21117".into(),
+        },
+        cors_origins: Vec::new(),
+        tls_enabled: false,
+        web_dir: None,
+        started_at: Instant::now(),
+        auth_rate_limiter: Arc::new(AuthRateLimiter::default()),
+        allow_unauthenticated_legacy_admin: false,
+    };
+    let app = router(state);
+
+    // 1. Alice sends her own verified X-RC-Device-Id -> target reports wol_reachable=true, reason="self_lan",
+    //    last_lan_addrs=["192.168.77.20"], lan_addrs=[], and online laptop reports power_control_capable=true.
+    let req_alice = Request::builder()
+        .uri("/api/v1/me/devices")
+        .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+        .header("x-rc-device-id", &alice_caller_id)
+        .body(Body::empty())
+        .unwrap();
+    let resp_alice = app.clone().oneshot(req_alice).await.unwrap();
+    assert_eq!(resp_alice.status(), StatusCode::OK);
+    let body_alice = axum::body::to_bytes(resp_alice.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed_alice: MyDevicesResponse = serde_json::from_slice(&body_alice).unwrap();
+    let target_view = parsed_alice
+        .devices
+        .iter()
+        .find(|d| d.device_id == target.device_id)
+        .unwrap();
+    assert!(target_view.wol_capable);
+    assert!(target_view.wol_reachable);
+    assert_eq!(target_view.wol_reachability_reason, "self_lan");
+    assert!(
+        target_view.lan_addrs.is_empty(),
+        "offline lan_addrs preserved empty"
+    );
+    assert_eq!(
+        target_view.last_lan_addrs,
+        vec!["192.168.77.20".to_string()]
+    );
+    assert!(!target_view.power_control_capable);
+
+    let caller_view = parsed_alice
+        .devices
+        .iter()
+        .find(|d| d.device_id == alice_caller_id)
+        .unwrap();
+    assert!(caller_view.online);
+    assert!(caller_view.power_control_capable);
+    assert_eq!(caller_view.wol_reachability_reason, "online");
+
+    // 2. Bob tries to spoof Alice's online device_id in X-RC-Device-Id -> MUST NOT leak Alice's peer!
+    let req_bob = Request::builder()
+        .uri("/api/v1/me/devices")
+        .header(header::AUTHORIZATION, format!("Bearer {bob_jwt}"))
+        .header("x-rc-device-id", &alice_caller_id)
+        .body(Body::empty())
+        .unwrap();
+    let resp_bob = app.oneshot(req_bob).await.unwrap();
+    assert_eq!(resp_bob.status(), StatusCode::OK);
+    let body_bob = axum::body::to_bytes(resp_bob.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed_bob: MyDevicesResponse = serde_json::from_slice(&body_bob).unwrap();
+    let bob_view = parsed_bob
+        .devices
+        .iter()
+        .find(|d| d.device_id == bob_target.device_id)
+        .unwrap();
+    assert!(!bob_view.wol_reachable);
+    assert_eq!(bob_view.wol_reachability_reason, "no_relay_peer");
+
+    drop(alice_conn);
+    signal_hub.shutdown_all().await;
+    let _ = srv_task.await;
+}

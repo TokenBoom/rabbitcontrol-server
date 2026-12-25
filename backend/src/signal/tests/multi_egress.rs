@@ -69,6 +69,7 @@ async fn multi_egress_alt_port_auth_punch_coord_and_register_clear() {
             nat_filtering: None,
             rcp2_v2: true,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await
@@ -367,6 +368,7 @@ async fn multi_egress_alt_port_auth_punch_coord_and_register_clear() {
             nat_filtering: None,
             rcp2_v2: true,
             tcp_punch: false,
+            power_control_capable: None,
         },
     )
     .await

@@ -70,6 +70,7 @@ async fn register_peer_with_opts(
             nat_filtering: None,
             rcp2_v2: true,
             tcp_punch,
+            power_control_capable: None,
         },
     )
     .await
@@ -573,6 +574,7 @@ async fn tcp_probe_works_over_tls_listener() {
             nat_filtering: None,
             rcp2_v2: true,
             tcp_punch: true,
+            power_control_capable: None,
         },
     )
     .await

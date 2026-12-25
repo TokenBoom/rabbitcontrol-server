@@ -169,6 +169,7 @@ pub(super) struct DeviceStatusBroadcast<'a> {
     pub(super) allow_remote_assist: bool,
     pub(super) allow_remote_control: bool,
     pub(super) wol_capable: bool,
+    pub(super) power_control_capable: bool,
 }
 
 pub(super) struct OwnedDeviceStatus {
@@ -186,6 +187,7 @@ pub(super) struct OwnedDeviceStatus {
     pub(super) allow_remote_assist: bool,
     pub(super) allow_remote_control: bool,
     pub(super) wol_capable: bool,
+    pub(super) power_control_capable: bool,
 }
 
 impl OwnedDeviceStatus {
@@ -211,8 +213,27 @@ impl OwnedDeviceStatus {
             allow_remote_assist: self.allow_remote_assist,
             allow_remote_control: self.allow_remote_control,
             wol_capable: self.wol_capable,
+            power_control_capable: online && self.power_control_capable,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingPowerPhase {
+    AwaitingAck,
+    Scheduled,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingPowerAction {
+    pub(super) requester_device_id: String,
+    pub(super) requester_conn_id: u64,
+    pub(super) target_device_id: String,
+    pub(super) target_conn_id: u64,
+    pub(super) owner_user_id: Uuid,
+    pub(super) phase: PendingPowerPhase,
+    pub(super) cancel_requested: bool,
+    pub(super) expires_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +249,7 @@ pub(super) struct ActivePeer {
     pub(super) allow_remote_assist: bool,
     pub(super) allow_remote_control: bool,
     pub(super) wol_capable: bool,
+    pub(super) power_control_capable: bool,
     pub(super) hostname: String,
     pub(super) alias: String,
     pub(super) os: String,
@@ -575,6 +597,7 @@ impl ActivePeer {
             allow_remote_assist: self.allow_remote_assist,
             allow_remote_control: self.allow_remote_control,
             wol_capable: self.wol_capable,
+            power_control_capable: self.power_control_capable,
         }
     }
 }

@@ -357,7 +357,7 @@ impl SignalHub {
     }
 
     async fn run_peer_reader_loop<S>(
-        &self,
+        self: &Arc<Self>,
         reader: &mut ReadHalf<S>,
         writer_done_rx: &mut oneshot::Receiver<()>,
         ctx: &PeerLoopCtx<'_>,
@@ -460,6 +460,7 @@ impl SignalHub {
             removed
         };
         if let Some(ref peer) = removed {
+            self.cleanup_pending_power_actions_for_peer(device_id, conn_id);
             if !peer.active_controllers.is_empty() {
                 self.broadcast_device_control_state(peer.owner_user_id, device_id, Vec::new());
             }
@@ -669,6 +670,7 @@ impl SignalHub {
             nat_filtering_opt: parsed.nat_filtering_opt,
             rcp2_v2: parsed.rcp2_v2,
             tcp_punch: parsed.tcp_punch,
+            power_control_capable: parsed.power_control_capable,
         };
 
         let peer_status = match self

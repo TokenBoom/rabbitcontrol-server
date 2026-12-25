@@ -348,5 +348,9 @@ pub fn build_cors_layer(origins: &[String]) -> Result<CorsLayer, String> {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]))
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static("x-rc-device-id"),
+        ]))
 }

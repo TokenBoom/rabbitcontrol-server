@@ -45,6 +45,7 @@ pub(super) struct ParsedRegister {
     pub(super) nat_filtering_opt: Option<String>,
     pub(super) rcp2_v2: bool,
     pub(super) tcp_punch: bool,
+    pub(super) power_control_capable: bool,
 }
 
 pub(super) struct ActivationInput {
@@ -65,6 +66,7 @@ pub(super) struct ActivationInput {
     pub(super) nat_filtering_opt: Option<String>,
     pub(super) rcp2_v2: bool,
     pub(super) tcp_punch: bool,
+    pub(super) power_control_capable: bool,
 }
 
 impl SignalHub {
@@ -241,6 +243,7 @@ impl SignalHub {
             nat_filtering,
             rcp2_v2,
             tcp_punch,
+            power_control_capable,
         } = first_frame
         else {
             self.send_error_frame(
@@ -318,6 +321,7 @@ impl SignalHub {
             nat_filtering_opt: normalize_nat_filtering(nat_filtering.as_deref()),
             rcp2_v2,
             tcp_punch,
+            power_control_capable: power_control_capable.unwrap_or(false),
         })
     }
 
@@ -619,6 +623,7 @@ impl SignalHub {
                 allow_remote_assist: effective_assist,
                 allow_remote_control: effective_remote_control,
                 wol_capable: effective_wol_capable,
+                power_control_capable: input.power_control_capable,
                 hostname: latest.hostname.clone(),
                 alias: latest.alias.clone(),
                 os: latest.os.clone(),
@@ -642,6 +647,7 @@ impl SignalHub {
             },
         ) {
             old_peer.cancel.kick(err_code::REPLACED_BY_NEW_CONNECTION);
+            self.cleanup_pending_power_actions_for_peer(&device_id, old_peer.conn_id);
             if !old_peer.active_controllers.is_empty() {
                 old_peer.owner_user_id
             } else {
@@ -710,6 +716,7 @@ impl SignalHub {
             allow_remote_assist: effective_assist,
             allow_remote_control: effective_remote_control,
             wol_capable: effective_wol_capable,
+            power_control_capable: input.power_control_capable,
         }))
     }
 }
